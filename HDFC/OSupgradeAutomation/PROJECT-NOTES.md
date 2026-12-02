@@ -1,6 +1,6 @@
 # OS Upgrade Automation — Project Context & Session Notes
 
-_Last updated: 2026-10-08 (repairing rc4 monitoring regressions: passive JSON-first reads, mutex-free readers, flat phase history, boot/sequence reconciliation, and resilient atomic publication)._
+_Last updated: 2026-11-17 (configurable target storage, installed VMware version warning, explicit dirty-bit bypass, failure/authentication validation, and exact progress reference)._
 
 > **How to use this file**: In a new chat session, tell me to "read
 > `PROJECT-NOTES.md` in OSUpgradeAutomation1 and continue" - that gives me
@@ -13,7 +13,82 @@ _Last updated: 2026-10-08 (repairing rc4 monitoring regressions: passive JSON-fi
 > ask me to refresh it.
 
 ## What this solution does
-### Latest Fix: October 8 Monitoring Regression
+### Latest Changes: Target Storage, Readiness, And Failure Visibility
+
+- `-RemoteStagingPath` already supported custom staging and remains available;
+  it accepts a separate local folder, including paths with spaces. Added
+  `-TargetDataRoot`, which defaults persistent runtime files to `Artifacts`,
+  backups to `Backup`, and status to `upgrade_status.json` beneath the chosen
+  root. Existing explicit `-BackupRoot`/`-StatusJsonPath` overrides win.
+  Without the new root, legacy default locations are retained.
+- The complete path configuration is persisted before Setup: monitor/recovery,
+  scheduled tasks, both CMD hooks, markers, inventories, status readers and
+  cleanup all honor it. Hooks now propagate errors instead of always returning
+  zero. The new helper routines are required as a matching companion set.
+- Target paths must be absolute local drive paths. Root-level, wildcard,
+  UNC/network-mapped, malformed and overlapping staging/backup/artifact
+  configurations are rejected. Drive and output-write validation happens
+  before long-running checks. Backups still require a non-system drive.
+  Setup's own Panther/CBS logs/registry and WindowsImageBackup layout remain
+  Windows-managed. Select `-IsoFolder` separately for input media on another
+  drive; target-root changes do not alter Server A's own log/mirror paths.
+- Resumes use the stored status/backup/artifact locations and refuse conflicting
+  relocation parameters. Custom cleanup only deletes the validated artifact
+  container/status file, not the storage root, backup, or staging directory.
+  Missing status no longer authorizes automatic cleanup; redirected paths and
+  backup overlap are refused before any deletion.
+- Added `-SkipDirtyBitCheck` on Server A and B. It defaults off, records
+  WARN/Skipped in reports/JSON/summary, performs no dirty-bit query or repair,
+  and does not bypass other checks. The logical precheck count remains 16.
+- Installed VMware Tools now produce a visible version/service/minimum warning
+  and persisted `VMwareToolsVersion`/`VMwareToolsCheckStatus`. This includes
+  leftover Tools on non-VMware hosts. VMware's existing minimum-version and
+  running-service requirements remain blocking; an acceptable version is
+  still a compatibility notice, not assurance for the target OS.
+- Validated current-user AD, explicit domain, and target-qualified local
+  credentials across the same WinRM/session/read/final-validation paths with
+  offline mocks. Explicit credentials continue to use Negotiate; TLS, UAC,
+  TrustedHosts and endpoint policy are not changed. The target checks for a
+  full administrative token and reports its identity before proceeding.
+  Live customer policy/network consistency still needs a representative test.
+- Fixed fail-open resume-inspection handling and misleading no-changes
+  messages. Failed prechecks return exit 1; task/staging/handoff exceptions
+  record a terminal failure at the last phase. Controlled reboot refuses a
+  failed/still-running Setup task result. Exit 2 remains monitoring timeout
+  and exit 3 remains unconfirmed final validation, not proof of OS failure.
+- Fixed outage-history reset after cached same-phase readings, so a later
+  phase-jump explanation remembers the recorded outage. Mirror access errors
+  now advise checking rights/attributes or an approved alternate Server A path;
+  the script does not silently change ACLs or claim an inaccessible mirror is
+  current.
+- Improved SFC classification for NUL-padded native output and corrected
+  timestamp parsing of current-run CBS repair evidence. DISM/SFC ordering and
+  the existing confirmed-corruption blocking policy are retained; no automated
+  DISM repair was introduced.
+- Documented and tested the unchanged workflow ranges and exact task-count
+  rounding in CODE-WALKTHROUGH.md: prechecks 0-10, backup 10-25, Downlevel25-50,
+  SafeOS50-70, FirstBoot70-85, OOBE85-95, validation95, and verified terminal100.
+  SafeOS has no fabricated live percentage and skipped work is labeled as
+  skipped/evaluated, not as a successful backup.
+
+Example (starts Setup after all gates/backups; use only in the approved window):
+
+```powershell
+$cred = Get-Credential 'SERVERB\UpgradeAdmin'
+.\ServerA-Orchestrator\Start-RemoteUpgradeOrchestrator.ps1 `
+    -TargetComputer 'SERVERB.contoso.com' -Credential $cred -UseSSL `
+    -RemoteStagingPath 'E:\OSUpgrade\Staging' `
+    -TargetDataRoot 'E:\OSUpgrade' -IsoFolder 'E:\ISO'
+```
+
+Only append `-SkipDirtyBitCheck` when the filesystem-health exception is
+explicitly approved. The offline suite covers path precedence/negative cases,
+missing D:, output-write probes, both hook commands/monitor bootstrap, cleanup
+scope, VMware warnings/blockers, dirty-bit bypass, identities, controlled
+restart failures, SFC parsing, outage memory, and exact progress endpoints.
+These checks do not execute live upgrades, repairs, or customer connections.
+
+### Previous Fix: October 8 Monitoring Regression
 
 The supplied testVM1 console run completed at 16:29:16 on build 20348, with a
 pre-existing activation warning. Its monitoring errors were real and must not

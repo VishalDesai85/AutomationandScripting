@@ -50,6 +50,17 @@
     D$ admin share) when WinRM/CIM is unavailable during reboots.
     Default: D:\upgrade_status.json
 
+.PARAMETER TargetDataRoot
+    Optional local folder on an available target drive, for example
+    E:\OSUpgrade. Stores persistent Scripts/Logs/markers under Artifacts,
+    defaults backups to Backup and status to upgrade_status.json beneath it.
+    Explicit BackupRoot/StatusJsonPath take precedence. Backups must still
+    use a non-system drive. Staging and Windows-owned Panther logs are separate.
+
+.PARAMETER SkipDirtyBitCheck
+    Explicitly bypass only disk dirty-bit validation. Records WARN/Skipped
+    without querying or modifying volume dirty bits. Other checks still run.
+
 .PARAMETER RetentionDays
     Days to retain the registry status key + JSON file + ProgramData artifacts
     after the upgrade reaches a terminal state, before automatic cleanup fires.
@@ -119,8 +130,9 @@
 param(
     [string]$IsoFolder          = "D:\ISO",
     [int]   $MinFreeSpaceGB     = 32,
-    [string]$BackupRoot         = "D:\UpgradeBackup",
-    [string]$StatusJsonPath     = "D:\upgrade_status.json",
+    [string]$BackupRoot         = "",
+    [string]$StatusJsonPath     = "",
+    [string]$TargetDataRoot     = "",
     [int]   $RetentionDays      = 14,
     [switch]$DisableAutoCleanup,
     [switch]$SkipPatchCheckLab,
@@ -128,6 +140,7 @@ param(
     [switch]$SkipOrphanedProfileCheck,
     [switch]$SkipUserProfileCountCheck,
     [switch]$SkipPendingFileRenameCheck,
+    [switch]$SkipDirtyBitCheck,
     [string]$MinVMwareToolsVersion = "12.0.0",
     [switch]$UseControlledReboot,
     [int]   $MaxPatchAgeDays    = 60
@@ -141,13 +154,22 @@ $ErrorActionPreference = "Stop"
 # scripts and between Server A / Server B).
 # =============================================================================
 $script:RegRoot     = "HKLM:\SOFTWARE\OSUpgradeAutomation"
-$script:BaseDir     = "C:\ProgramData\OSUpgradeAutomation"
+$script:StatusHelper = Join-Path $PSScriptRoot "OSUpgradeStatus.ps1"
+if (-not (Test-Path -LiteralPath $script:StatusHelper)) {
+    throw "Required shared status helper not found: $script:StatusHelper"
+}
+. $script:StatusHelper
+$executionIdentity = Get-UpgradeExecutionIdentity
+$targetPaths = Resolve-UpgradeTargetPaths -TargetDataRoot $TargetDataRoot -BackupRoot $BackupRoot `
+    -StatusJsonPath $StatusJsonPath -RemoteStagingPath $PSScriptRoot -CheckDrives
+$BackupRoot = $targetPaths.BackupRoot
+$StatusJsonPath = $targetPaths.StatusJsonPath
+$script:BaseDir     = $targetPaths.ArtifactRoot
 $script:ScriptsDir  = Join-Path $script:BaseDir "Scripts"
 $script:LogDir      = Join-Path $script:BaseDir "Logs"
 $script:StatusJson  = $StatusJsonPath
 $script:MarkerOOBE  = Join-Path $script:BaseDir "postoobe.marker"
 $script:MarkerRB    = Join-Path $script:BaseDir "rollback.marker"
-$script:StatusHelper = Join-Path $PSScriptRoot "OSUpgradeStatus.ps1"
 
 $script:TaskMonitor   = "OSUpgradePhaseMonitor"
 $script:TaskReboot    = "OSUpgradeRebootWatcher"
@@ -157,8 +179,10 @@ $script:TaskSetupRun  = "OSUpgradeSetupLaunch"
 # Master run log - everything (pre-checks, backup, mount, launch) is appended
 # here so there is a single, complete audit trail for this run, as requested.
 foreach ($d in @($script:BaseDir, $script:ScriptsDir, $script:LogDir)) {
-    if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+    Initialize-UpgradeOutputDirectory -Path $d
 }
+Initialize-UpgradeOutputDirectory -Path $BackupRoot
+Initialize-UpgradeOutputDirectory -Path (Split-Path -Parent $StatusJsonPath)
 $script:RunStamp = Get-Date -Format "yyyyMMdd_HHmmss"
 $script:LogFile  = Join-Path $script:LogDir "OSUpgradeAutomation_$($script:RunStamp).log"
 
@@ -182,13 +206,6 @@ function Write-Log {
     }
     Add-Content -Path $script:LogFile -Value $line -Encoding UTF8
 }
-
-# Both target-side processes use one JSON schema and one monotonic end-to-end
-# percentage model from this shared helper.
-if (-not (Test-Path $script:StatusHelper)) {
-    throw "Required shared status helper not found: $script:StatusHelper"
-}
-. $script:StatusHelper
 
 # Hold this named mutex for the lifetime of the kickoff PowerShell process.
 # A previous WinRM caller can disconnect while DISM/SFC is still running; a
@@ -274,6 +291,7 @@ public static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool Disable
 
 Write-Log "===================================================================="
 Write-Log "Start-TargetUpgrade.ps1 invoked on $env:COMPUTERNAME"
+Write-Log "Target execution identity: $executionIdentity (administrative token verified)"
 Write-Log "===================================================================="
 
 # =============================================================================
@@ -308,6 +326,8 @@ if ($priorStatus) {
     $looksActive = $setupIsRunning -or ($pantherFreshMin -lt 5)
 
     if ($priorStatus -eq "InProgress" -and ($looksActive -or [int]$priorPhase -ge 3)) {
+        $script:KickoffMutex.ReleaseMutex()
+        $script:KickoffMutex.Dispose()
         throw "A prior upgrade attempt is unresolved on $env:COMPUTERNAME (Phase=$priorPhase, setup running=$setupIsRunning). Refusing a second Setup launch or deletion of diagnostic state. Resume the orchestrator to reconcile completion/interruption, or investigate manually."
     } else {
         Write-Log "Detected leftover state from a prior attempt (Phase=$priorPhase, Status=$priorStatus) that does NOT look active (setup process running=$setupIsRunning, setupact.log age=$([math]::Round($pantherFreshMin,1)) min) - cleaning it up before starting fresh." "WARN"
@@ -333,10 +353,14 @@ Set-UpgradeRegistryValue -Name "RunId" -Value ([guid]::NewGuid().ToString())
 Set-UpgradeRegistryValue -Name "StartTime" -Value ($runStartedAt.ToString("yyyy-MM-dd HH:mm:ss"))
 Set-UpgradeRegistryValue -Name "StartTimeUtc" -Value ([DateTimeOffset]$runStartedAt).ToUniversalTime().ToString("o")
 Set-UpgradeRegistryValue -Name "StatusJsonPath" -Value $script:StatusJson
+Set-UpgradeRegistryValue -Name "TargetDataRoot" -Value $targetPaths.TargetDataRoot
+Set-UpgradeRegistryValue -Name "ArtifactRoot" -Value $script:BaseDir
+Set-UpgradeRegistryValue -Name "BackupRoot" -Value $BackupRoot
 Set-UpgradeRegistryValue -Name "RebootCount" -Value 0 -Type DWord
 Update-UpgradeBootEvidence | Out-Null
 Set-Phase -Phase 1 -PhaseName "Pre-Upgrade Assessment" -Status "InProgress" `
     -PercentComplete 0 -PercentSource "Measured" -ProgressSource "StageBoundary" -ProgressFreshness "Milestone"
+Write-Log "Target storage: artifacts=$script:BaseDir; backup=$BackupRoot; status=$StatusJsonPath"
 
 # =============================================================================
 # SECTION 2 - HARD-FAIL PRE-CHECKS (spec Section 1)
@@ -432,6 +456,10 @@ try {
 }
 
 # --- Disk dirty-bit validation (read-only, all local fixed NTFS volumes) -----
+if ($SkipDirtyBitCheck) {
+    Set-UpgradeRegistryValue -Name "DirtyBitCheckStatus" -Value "Skipped"
+    Add-PreCheckResult -Name "Disk dirty-bit validation" -Result "WARN" -Detail "BYPASSED explicitly with -SkipDirtyBitCheck. No volume dirty bits were queried or changed. Filesystem-health risk has not been assessed; all other safety checks remain enabled."
+} else {
 try {
     $dirtyBitResults = @(Get-UpgradeDiskDirtyState)
     $dirtyVolumes = @($dirtyBitResults | Where-Object { $_.IsDirty })
@@ -446,6 +474,7 @@ try {
 } catch {
     Set-UpgradeRegistryValue -Name "DirtyBitCheckStatus" -Value "Unknown"
     Add-PreCheckResult -Name "Disk dirty-bit validation" -Result "FAIL" -Detail "Could not verify volume dirty bits: $_. Resolve the query failure before upgrading; no repair was attempted."
+}
 }
 
 # --- 2.4 Pending reboot check -------------------------------------------------
@@ -524,7 +553,7 @@ try {
     $cbsLogPath   = Join-Path $env:WINDIR "Logs\CBS\CBS.log"
     $sfcScanStart = Get-Date
     Write-Log "Running 'sfc /scannow' (may take several minutes)..."
-    $sfcOutput = & sfc.exe /scannow 2>&1 | Out-String
+    $sfcOutput = (& sfc.exe /scannow 2>&1 | Out-String) -replace '\x00', ''
     $sfcLogPath = Join-Path $script:LogDir "SfcScanNow_$($script:RunStamp).log"
     Add-Content -Path $sfcLogPath -Value $sfcOutput -Encoding UTF8
 
@@ -535,9 +564,11 @@ try {
     try {
         if (Test-Path $cbsLogPath) {
             Get-Content -Path $cbsLogPath -Tail 20000 -ErrorAction SilentlyContinue | ForEach-Object {
-                if ($_ -match '^(?<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})' -and $_ -match '(?i)\[SR\].*(cannot repair|corrupt)') {
-                    $lineTime = $null
-                    if ([datetime]::TryParseExact($Matches.ts, "yyyy-MM-dd HH:mm:ss", $null, [System.Globalization.DateTimeStyles]::None, [ref]$lineTime)) {
+                if ($_ -match '^(?<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})') {
+                    $timestampText = $Matches.ts
+                    if ($_ -notmatch '(?i)\[SR\].*(cannot repair|corrupt)') { return }
+                    $lineTime = [datetime]::MinValue
+                    if ([datetime]::TryParseExact($timestampText, "yyyy-MM-dd HH:mm:ss", $null, [System.Globalization.DateTimeStyles]::None, [ref]$lineTime)) {
                         if ($lineTime -ge $sfcScanStart) { $cbsErrorCount++ }
                     }
                 }
@@ -829,37 +860,31 @@ try {
 
 # --- VMware Tools currency (VMware VMs only; Hyper-V/physical are skipped) ---
 try {
-    $cs = Get-CimInstance Win32_ComputerSystem
-    if ($cs.Manufacturer -match "VMware") {
-        $vmToolsKey = "HKLM:\SOFTWARE\VMware, Inc.\VMware Tools"
-        $installed  = Test-Path $vmToolsKey
-        $toolsOk    = $false
-        $verFound   = $null
-        if ($installed) {
-            $installPath = (Get-ItemProperty $vmToolsKey -ErrorAction SilentlyContinue).InstallPath
-            $toolboxCmd  = Join-Path $installPath "VMwareToolboxCmd.exe"
-            if (Test-Path $toolboxCmd) {
-                $rawVer = & $toolboxCmd -v 2>$null
-                if ($rawVer -match '(\d+\.\d+\.\d+)') {
-                    $verFound = [version]$Matches[1]
-                    $toolsOk  = ($verFound -ge [version]$MinVMwareToolsVersion)
-                }
-            }
-            $svc = Get-Service -Name "VMTools" -ErrorAction SilentlyContinue
-            if (-not $svc -or $svc.Status -ne "Running") { $toolsOk = $false }
-        }
-
-        if ($toolsOk) {
-            Add-PreCheckResult -Name "VMware Tools up-to-date (VMware VM detected)" -Result "PASS" -Detail "Version $verFound (>= $MinVMwareToolsVersion), service running."
+    $tools = Get-UpgradeVMwareToolsState -MinimumVersion $MinVMwareToolsVersion
+    Set-UpgradeRegistryValue -Name "VMwareToolsVersion" -Value $(if ($tools.Installed) { $tools.Version } else { "NotInstalled" })
+    if ($tools.Installed) {
+        Write-Log "VMware Tools detected: version=$($tools.Version), service=$($tools.ServiceState), configured minimum=$MinVMwareToolsVersion. Review guest-tools/target-OS compatibility with the virtualization owner before upgrading." "WARN"
+    }
+    if ($tools.IsVMware) {
+        if ($tools.MeetsMinimum) {
+            Set-UpgradeRegistryValue -Name "VMwareToolsCheckStatus" -Value "Warning"
+            Add-PreCheckResult -Name "VMware Tools up-to-date (VMware VM detected)" -Result "WARN" -Detail "Installed version $($tools.Version) meets minimum $MinVMwareToolsVersion; service=$($tools.ServiceState). Confirm compatibility with the target Windows Server release."
         } else {
-            Add-PreCheckResult -Name "VMware Tools up-to-date (VMware VM detected)" -Result "FAIL" -Detail "VMware Tools missing, not running, or below required version $MinVMwareToolsVersion (found: $verFound). Update VMware Tools before upgrading."
+            Set-UpgradeRegistryValue -Name "VMwareToolsCheckStatus" -Value "Failed"
+            Add-PreCheckResult -Name "VMware Tools up-to-date (VMware VM detected)" -Result "FAIL" -Detail "VMware Tools missing, not running, version unknown, or below required version $MinVMwareToolsVersion (found: $($tools.Version), service: $($tools.ServiceState)). Resolve before upgrading."
         }
-    } elseif ($cs.Manufacturer -match "Microsoft Corporation" -and $cs.Model -match "Virtual Machine") {
+    } elseif ($tools.Installed) {
+        Set-UpgradeRegistryValue -Name "VMwareToolsCheckStatus" -Value "Warning"
+        Add-PreCheckResult -Name "VMware Tools check" -Result "WARN" -Detail "VMware Tools version $($tools.Version) is present on non-VMware hardware (Manufacturer='$($tools.Manufacturer)'). Review whether these components are still required and compatible."
+    } elseif ($tools.Manufacturer -match "Microsoft Corporation" -and $tools.Model -match "Virtual Machine") {
+        Set-UpgradeRegistryValue -Name "VMwareToolsCheckStatus" -Value "NotApplicable"
         Add-PreCheckResult -Name "VMware Tools check" -Result "PASS" -Detail "Hyper-V VM detected - VMware Tools check not applicable, continuing."
     } else {
-        Add-PreCheckResult -Name "VMware Tools check" -Result "PASS" -Detail "Not a VMware VM (Manufacturer='$($cs.Manufacturer)') - check not applicable."
+        Set-UpgradeRegistryValue -Name "VMwareToolsCheckStatus" -Value "NotApplicable"
+        Add-PreCheckResult -Name "VMware Tools check" -Result "PASS" -Detail "Not a VMware VM (Manufacturer='$($tools.Manufacturer)') - check not applicable."
     }
 } catch {
+    Set-UpgradeRegistryValue -Name "VMwareToolsCheckStatus" -Value "Unknown"
     Add-PreCheckResult -Name "VMware Tools check" -Result "WARN" -Detail "Could not evaluate hypervisor/VMware Tools state: $_ - proceeding with a warning."
 }
 
@@ -1014,7 +1039,7 @@ try {
         # to this script in the staging folder, so the admin has a third,
         # zero-copy-paste option alongside the printed per-SID commands and the
         # printed bulk script.
-        $orphanScriptDir  = if ($PSScriptRoot) { $PSScriptRoot } else { "C:\Temp\OSUpgradeStaging" }
+        $orphanScriptDir  = if ($PSScriptRoot) { $PSScriptRoot } else { $script:ScriptsDir }
         $orphanScriptPath = Join-Path $orphanScriptDir "Remove-OrphanedProfiles.ps1"
         $orphanScriptWritten = $false
         try {
@@ -1493,6 +1518,8 @@ if ($hardFailures.Count -gt 0) {
     Set-Phase -Phase 1 -PhaseName "Pre-Upgrade Assessment" -Status "Failed" -PercentComplete 0 `
         -ProgressSource "PrecheckGate" -ProgressFreshness "Terminal" -Notes $msg
     Write-Log "PRE-CHECK GATE FAILED - terminating immediately. Details: $msg" "ERROR"
+    $script:KickoffMutex.ReleaseMutex()
+    $script:KickoffMutex.Dispose()
     throw "Pre-upgrade assessment failed: $msg"
 }
 Write-Log "All hard-fail pre-checks PASSED. Warnings (non-blocking): $($warnings.Count)"
@@ -1788,12 +1815,15 @@ try {
     Set-Phase -Phase 2 -PhaseName "State & Policy Backup" -Status "Failed" -PercentComplete 0 `
         -ProgressSource "BackupFailure" -ProgressFreshness "Terminal" -Notes "$_"
     Write-Log "Backup phase failed critically - terminating: $_" "ERROR"
+    $script:KickoffMutex.ReleaseMutex()
+    $script:KickoffMutex.Dispose()
     throw
 }
 
 # =============================================================================
 # SECTION 4 - RECORD BASELINE + STAGE COMPANION SCRIPTS + SCHEDULED TASKS
 # =============================================================================
+try {
 $osInfo      = Get-CimInstance Win32_OperatingSystem
 $sourceBuild = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion").CurrentBuildNumber
 $sourceEditionId = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name EditionID -ErrorAction SilentlyContinue).EditionID
@@ -1829,11 +1859,14 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 foreach ($f in @("OSUpgradeStatus.ps1","Update-UpgradeStatus.ps1","Remove-UpgradeArtifacts.ps1","setupcomplete.cmd","setuprollback.cmd","LGPO.exe")) {
     $src = Join-Path $here $f
     if (Test-Path $src) {
-        Copy-Item -Path $src -Destination $script:ScriptsDir -Force
+        $destination = Join-Path $script:ScriptsDir $f
+        if ([IO.Path]::GetFullPath($src) -ne [IO.Path]::GetFullPath($destination)) {
+            Copy-Item -LiteralPath $src -Destination $destination -Force -ErrorAction Stop
+        }
     } elseif ($f -eq "LGPO.exe") {
         Write-Log "Optional companion 'LGPO.exe' not found next to this script - LGPO-based Local GPO backup was skipped earlier (non-blocking)." "WARN"
     } else {
-        Write-Log "Companion file '$f' not found next to this script - copy it manually into $script:ScriptsDir before relying on phase tracking / hooks." "WARN"
+        throw "Required companion '$f' is missing from '$here'. Setup has not been started; restore the complete script set."
     }
 }
 
@@ -1975,6 +2008,10 @@ try {
     if ($UseControlledReboot) {
         Write-Log "UseControlledReboot specified: waiting for the setup.exe process to exit before triggering the first restart..."
         while (Get-Process -Name $setupProcNames -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 15 }
+        $setupTaskResult = (Get-ScheduledTaskInfo -TaskName $script:TaskSetupRun -ErrorAction Stop).LastTaskResult
+        if ($setupTaskResult -notin @(0,3010)) {
+            throw "Controlled restart refused: Setup task returned $setupTaskResult instead of success/reboot-required (0/3010). Review Panther and Task Scheduler logs; no restart was requested."
+        }
         Write-Log "setup.exe process(es) exited. Triggering controlled restart in 60 seconds."
         # No fabricated percentage here either (was a hardcoded 25%) - by
         # this point real Measured data from setupact.log/mosetup registry
@@ -1992,3 +2029,19 @@ try {
 }
 
 Write-Log "Start-TargetUpgrade.ps1 completed its kickoff work and is exiting. Monitor $env:COMPUTERNAME from Server A using Start-RemoteUpgradeOrchestrator.ps1."
+} catch {
+    if ((Get-UpgradeRegistryValue -Name "Status") -ne "Failed") {
+        $failedPhase = [int](Get-UpgradeRegistryValue -Name "Phase" -Default 2)
+        $failedName = Get-UpgradeRegistryValue -Name "PhaseName" -Default "Target kickoff"
+        Set-Phase -Phase $failedPhase -PhaseName $failedName -Status "Failed" `
+            -ProgressSource "TargetKickoff" -ProgressFreshness "Terminal" `
+            -Notes "Target staging/task registration/Setup handoff failed at '$failedName': $_. Review $script:LogFile."
+    }
+    Write-Log "Target kickoff failed: $_" "ERROR"
+    throw
+} finally {
+    if ($kickoffLockTaken) {
+        $script:KickoffMutex.ReleaseMutex()
+        $script:KickoffMutex.Dispose()
+    }
+}

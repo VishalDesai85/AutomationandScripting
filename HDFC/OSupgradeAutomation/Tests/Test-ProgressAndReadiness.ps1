@@ -423,11 +423,17 @@ foreach ($name in @('ConvertFrom-UpgradePhaseHistory','Write-UpgradeJsonFile')) 
     $state['UserProfileCountCheckStatus'] = 'Passed'
     $state['OrphanedProfileCheckStatus'] = 'Skipped'
     $state['PendingFileRenameCheckStatus'] = 'Skipped'
+    $state['ArtifactRoot'] = 'E:\Upgrade Data\Artifacts'
+    $state['BackupRoot'] = 'E:\Upgrade Data\Backup'
+    $state['StatusJsonPath'] = 'E:\Upgrade Data\upgrade_status.json'
+    $state['VMwareToolsVersion'] = '12.4.5'
+    $state['VMwareToolsCheckStatus'] = 'Warning'
     $snapshot = Get-UpgradeStatusSnapshot
     Assert-Condition ($snapshot.IsTerminal -and $snapshot.SetupPhaseHistory[0].Phase -eq 4) 'Structured history or terminal flag missing from target snapshot'
     Assert-Condition ($snapshot.UserProfileCount -eq 12 -and $snapshot.TotalProfileCount -eq 15 -and $snapshot.OrphanedProfileCheckStatus -eq 'Skipped') 'Readiness reporting fields missing from target snapshot'
     Assert-Condition (-not $snapshot.Contains('UserProfileCountLimit') -and -not $snapshot.Contains('UserProfileCountCheckStatus')) 'Retired profile gate fields must not be published, even if old registry values remain'
     Assert-Condition ($snapshot.PendingFileRenameCheckStatus -eq 'Skipped') 'Pending-file-rename gate reporting missing from target snapshot'
+    Assert-Condition ($snapshot.ArtifactRoot -eq $state.ArtifactRoot -and $snapshot.StatusJsonPath -eq $state.StatusJsonPath -and $snapshot.VMwareToolsVersion -eq '12.4.5') 'Custom path and VMware fields must survive target status publication'
 
     $bootFixture = @{ Time = [datetime]'2026-01-01 10:00:00' }
     function Get-CimInstance { param($ClassName, $OperationTimeoutSec, $ErrorAction) [pscustomobject]@{ LastBootUpTime = $bootFixture.Time } }
@@ -716,7 +722,7 @@ foreach ($name in @('ConvertFrom-UpgradePhaseHistory','Write-UpgradeJsonFile')) 
     } | Sort-Object -Unique)
     Assert-Condition ($names.Count -eq 16) "Expected exactly 16 distinct prechecks, found $($names.Count)"
     foreach ($file in @('Start-TargetUpgrade.ps1','Start-RemoteUpgradeOrchestrator.ps1')) {
-        foreach ($flag in @('SkipOrphanedProfileCheck','SkipUserProfileCountCheck','SkipPendingFileRenameCheck')) {
+        foreach ($flag in @('SkipOrphanedProfileCheck','SkipUserProfileCountCheck','SkipPendingFileRenameCheck','SkipDirtyBitCheck')) {
             $parameter = $syntaxTrees[$file].ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq $flag }
             Assert-Condition ($null -ne $parameter -and $null -eq $parameter.DefaultValue) "$file $flag must default off"
             Assert-Condition ($syntaxTrees['Start-RemoteUpgradeOrchestrator.ps1'].Extent.Text -match ($flag + '\s*=\s*\[bool\]\$' + $flag)) "$flag is not passed through to the target"
@@ -747,7 +753,7 @@ foreach ($name in @('ConvertFrom-UpgradePhaseHistory','Write-UpgradeJsonFile')) 
     function Join-Path {
         param($Path, $ChildPath)
         if ($ChildPath -eq 'Scripts\OSUpgradeStatus.ps1') { return $helperPath }
-        Microsoft.PowerShell.Management\Join-Path -Path $Path -ChildPath $ChildPath
+        [IO.Path]::Combine($Path, $ChildPath)
     }
     function Test-Path { param($LiteralPath, $Path) return (-not ($fixture.MissingScript -and $LiteralPath -like '*Update-UpgradeStatus.ps1')) }
     function Get-ItemProperty {
@@ -771,7 +777,7 @@ foreach ($name in @('ConvertFrom-UpgradePhaseHistory','Write-UpgradeJsonFile')) 
         throw 'Routine status reads must not query CIM'
     }
     function Get-ScheduledTask { param($TaskName, $ErrorAction) $fixture.TaskReads++; if ($fixture.TaskState) { return [pscustomobject]@{ State = $fixture.TaskState } } }
-    function New-ScheduledTaskAction { param($Execute, $Argument) Assert-Condition ($Argument -like '*Update-UpgradeStatus.ps1*') 'Recovery must launch only the status monitor'; return 'action' }
+    function New-ScheduledTaskAction { param($Execute, $Argument) $fixture.LastActionArgument = $Argument; Assert-Condition ($Argument -like '*Update-UpgradeStatus.ps1*') 'Recovery must launch only the status monitor'; return 'action' }
     function New-ScheduledTaskTrigger { param([switch]$Once, $At, $RepetitionInterval, $RepetitionDuration, [switch]$AtStartup) return 'trigger' }
     function New-ScheduledTaskPrincipal { param($UserId, $LogonType, $RunLevel) return 'principal' }
     function New-ScheduledTaskSettingsSet {
@@ -833,6 +839,12 @@ foreach ($name in @('ConvertFrom-UpgradePhaseHistory','Write-UpgradeJsonFile')) 
     $observation = Get-RemoteUpgradeObservation -ComputerName 'mock-target' -Transport Http -RefreshMonitor
     Assert-Condition ($observation.LiveState.MonitorRecoveryError -like '*Monitor script missing*' -and $fixture.Starts -eq 2) 'Failed recovery must be explicit, not success-shaped'
     Assert-Condition ($fixture.Removed -eq 12) 'Every live observation must clean up its job'
+    $fixture.MissingScript = $false
+    $fixture.Registry | Add-Member -NotePropertyName ArtifactRoot -NotePropertyValue 'E:\Upgrade Data\Artifacts'
+    $fixture.Registry.StatusJsonPath = 'E:\Upgrade Data\current.json'
+    $observation = Get-RemoteUpgradeObservation -ComputerName 'mock-target' -Transport Http -JsonPath $fixture.Registry.StatusJsonPath -RefreshMonitor
+    Assert-Condition ($fixture.LastActionArgument -like '*E:\Upgrade Data\Artifacts\Scripts\Update-UpgradeStatus.ps1*' -and
+        $observation.ProducerStatus.StatusJsonPath -eq $fixture.Registry.StatusJsonPath) 'Lost-monitor recovery must honor persisted custom runtime/status paths rather than ProgramData'
     'PASS: live registry/build probing, HTTP/HTTPS identity, missing monitor repair, and no Setup relaunch (mocked)'
 }
 
@@ -969,6 +981,11 @@ foreach ($name in @('ConvertFrom-UpgradePhaseHistory','Write-UpgradeJsonFile')) 
         Mode = 'ActivePolling'; TargetBuild = '20348'
     })
     $fixture.Queue.Enqueue([pscustomobject]@{ Mode = 'Offline'; Status = 'Unknown'; Notes = 'No channel answered' })
+    $fixture.Queue.Enqueue([pscustomobject]@{
+        RunId = 'loop-run'; Sequence = 10; Phase = 3; PhaseName = 'Downlevel Phase'; Status = 'InProgress'
+        PercentComplete = 50; StatusUpdatedAtUtc = [DateTimeOffset]::UtcNow.AddMinutes(-6).ToString('o')
+        Mode = 'ActivePolling'; TargetBuild = '20348'
+    })
     foreach ($mode in @('Heartbeat','ActivePolling')) {
         $fixture.Queue.Enqueue([pscustomobject]@{
             RunId = 'loop-run'; Sequence = 20; Phase = 7; PhaseName = 'Completed'; Status = 'Completed'
@@ -979,12 +996,14 @@ foreach ($name in @('ConvertFrom-UpgradePhaseHistory','Write-UpgradeJsonFile')) 
     }
     . $monitorCode
     Assert-Condition ($finalOutcome -eq 'Completed' -and $fixture.Queue.Count -eq 0) 'Main loop must wait for live verification, then finish immediately'
-    Assert-Condition (($fixture.Percentages -join ',') -eq '50,50,100' -and $status.PercentComplete -eq 100) 'Main loop lost cached progress or remained stuck below completion'
+    Assert-Condition (($fixture.Percentages -join ',') -eq '50,50,50,100' -and $status.PercentComplete -eq 100) 'Main loop lost cached progress or remained stuck below completion'
     Assert-Condition (@($fixture.Messages | Where-Object { $_ -like '*stale/unavailable*Downlevel*' }).Count -gt 0) 'Console did not report stale publication and its phase'
     Assert-Condition (@($fixture.Messages | Where-Object { $_ -like 'Validating update for a few seconds*' }).Count -eq 1) 'Final verification must show a single clean validation message'
     Assert-Condition (@($fixture.Messages | Where-Object { $_ -like '*Final validation pending*' }).Count -eq 0) 'Retry diagnostics must not clutter the console'
     Assert-Condition (@($fixture.Messages | Where-Object { $_ -like 'Confirmed Setup history: Safe OS Phase*' }).Count -eq 1) 'Missed Safe OS history must be printed exactly once'
     Assert-Condition (@($fixture.Messages | Where-Object { $_ -like 'Confirmed Setup history: First Boot Phase*' }).Count -eq 1) 'Missed First Boot history must be printed exactly once'
+    Assert-Condition (@($fixture.Messages | Where-Object { $_ -like '*connectivity outage WAS observed*' }).Count -eq 1 -and
+        @($fixture.Messages | Where-Object { $_ -like '*No connectivity outage was sampled*' }).Count -eq 0) 'A cached same-phase reading must not erase the outage before a later phase jump explains it'
 
     $fixture.Messages = @(); $fixture.Percentages = @(); $fixture.Sleeps = 0; $script:LastProducerStatus = $null
     $fixture.Queue.Enqueue([pscustomobject]@{
@@ -1059,6 +1078,7 @@ foreach ($name in @('ConvertFrom-UpgradePhaseHistory','Write-UpgradeJsonFile')) 
         $fixture.Count = $case.Count; $fixture.FailRead = $case.ReadError; $fixture.FailCsv = $case.CsvError
         $fixture.State = @{}; $fixture.Results = @(); $fixture.Messages = @()
         $hardFailures = [Collections.Generic.List[string]]::new()
+        $script:KickoffMutex = New-TestMutex
         $SkipUserProfileCountCheck = $case.Skip
         $SkipOrphanedProfileCheck = $true
         $SkipPendingFileRenameCheck = $true
@@ -1499,6 +1519,430 @@ function Write-Log { param($Message, $Level) Write-Output "$Level : $Message" }
             if ([IO.File]::Exists($temporaryFile)) { [IO.File]::Delete($temporaryFile) }
         }
     }
+}
+
+& {
+    . (Get-TestFunction $syntaxTrees['OSUpgradeStatus.ps1'] 'Resolve-UpgradeTargetPaths')
+    $paths = Resolve-UpgradeTargetPaths
+    Assert-Condition ($paths.BackupRoot -eq 'D:\UpgradeBackup' -and $paths.StatusJsonPath -eq 'D:\upgrade_status.json') 'Unspecified storage must preserve legacy defaults'
+    Assert-Condition ($paths.ArtifactRoot -eq (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'OSUpgradeAutomation')) 'Default persistent artifacts must follow target ProgramData'
+    $paths = Resolve-UpgradeTargetPaths -TargetDataRoot 'E:\Upgrade Data' -RemoteStagingPath 'E:\Stage Files'
+    Assert-Condition ($paths.ArtifactRoot -eq 'E:\Upgrade Data\Artifacts' -and $paths.BackupRoot -eq 'E:\Upgrade Data\Backup' -and $paths.StatusJsonPath -eq 'E:\Upgrade Data\upgrade_status.json' -and $paths.RemoteStagingPath -eq 'E:\Stage Files') 'One target root must relocate every automation-owned output while staging remains independent'
+    $paths = Resolve-UpgradeTargetPaths -TargetDataRoot 'E:\Upgrade Data' -BackupRoot 'F:\Protected Backup' -StatusJsonPath 'G:\Status Files\current.json'
+    Assert-Condition ($paths.BackupRoot -eq 'F:\Protected Backup' -and $paths.StatusJsonPath -eq 'G:\Status Files\current.json') 'Explicit backup/status overrides must take precedence over root defaults'
+    foreach ($case in @(
+        @{ TargetDataRoot = 'E:\' },
+        @{ TargetDataRoot = '..\Upgrade' },
+        @{ TargetDataRoot = '\\server\share\Upgrade' },
+        @{ TargetDataRoot = 'E:\Upgrade*' },
+        @{ TargetDataRoot = 'E:\Bad"Path' },
+        @{ TargetDataRoot = 'E:\%TEMP%\Upgrade' },
+        @{ TargetDataRoot = 'E:\Upgrade:stream' },
+        @{ TargetDataRoot = 'E:\NUL\Upgrade' },
+        @{ TargetDataRoot = 'E:\Trailing.\Upgrade' },
+        @{ TargetDataRoot = 'E:\Upgrade'; BackupRoot = 'E:\Upgrade\Artifacts\Backup' },
+        @{ TargetDataRoot = 'E:\Upgrade'; RemoteStagingPath = 'E:\Upgrade\Artifacts' },
+        @{ TargetDataRoot = 'E:\Upgrade'; RemoteStagingPath = 'E:\Upgrade' },
+        @{ TargetDataRoot = 'E:\Upgrade'; StatusJsonPath = 'E:\Upgrade\Artifacts\Scripts\Update-UpgradeStatus.ps1' },
+        @{ TargetDataRoot = 'E:\Upgrade'; StatusJsonPath = 'E:\Stage\status.json'; RemoteStagingPath = 'E:\Stage' },
+        @{ TargetDataRoot = 'E:\Upgrade'; StatusJsonPath = 'E:\Status\' },
+        @{ BackupRoot = "$env:SystemDrive\UnsafeBackup" }
+    )) {
+        $blocked = $false
+        try { Resolve-UpgradeTargetPaths @case | Out-Null } catch { $blocked = $true }
+        Assert-Condition $blocked "Unsafe or conflicting target path was accepted: $($case | ConvertTo-Json -Compress)"
+    }
+    $fixture = @{ Missing = 'D:\'; Mapped = '' }
+    function Test-Path { param($LiteralPath, $PathType, $ErrorAction) return ($LiteralPath -ne $fixture.Missing) }
+    function Get-PSDrive { param($Name, $PSProvider, $ErrorAction) [pscustomobject]@{ DisplayRoot = $fixture.Mapped } }
+    $paths = Resolve-UpgradeTargetPaths -TargetDataRoot 'E:\Upgrade' -RemoteStagingPath 'C:\Temp\Stage' -CheckDrives
+    Assert-Condition ($paths.StatusJsonPath -like 'E:\*') 'Missing D drive must not be required when a complete custom target root is provided'
+    $blocked = $false
+    try { Resolve-UpgradeTargetPaths -CheckDrives | Out-Null } catch { $blocked = $_.Exception.Message -like "*Target drive 'D:\' is unavailable*" }
+    Assert-Condition $blocked 'An unavailable default drive must fail before expensive prechecks/backup instead of silently publishing elsewhere'
+    $fixture.Mapped = '\\fileserver\share'
+    $blocked = $false
+    try { Resolve-UpgradeTargetPaths -TargetDataRoot 'E:\Upgrade' -CheckDrives | Out-Null } catch { $blocked = $_.Exception.Message -like '*Mapped network drive*' }
+    Assert-Condition $blocked 'User-session mapped output drives must not be offered to SYSTEM tasks'
+    'PASS: default/custom storage layout, explicit overrides, unavailable drives, unsafe paths, overlap and mapped-drive rejection'
+}
+
+& {
+    . (Get-TestFunction $syntaxTrees['OSUpgradeStatus.ps1'] 'Initialize-UpgradeOutputDirectory')
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('UpgradeWriteProbe_' + [guid]::NewGuid().ToString('N'))
+    try {
+        Initialize-UpgradeOutputDirectory -Path (Join-Path $root 'Logs')
+        Assert-Condition ([IO.Directory]::Exists((Join-Path $root 'Logs'))) 'Output preflight must create the selected directory'
+        Assert-Condition (@(Get-ChildItem -LiteralPath (Join-Path $root 'Logs') -Force).Count -eq 0) 'Output preflight must clean its access-probe file'
+        $file = Join-Path $root 'existing-file'
+        [IO.File]::WriteAllText($file, 'do not overwrite')
+        $blocked = $false
+        try { Initialize-UpgradeOutputDirectory -Path $file } catch { $blocked = $true }
+        Assert-Condition ($blocked -and [IO.File]::ReadAllText($file) -eq 'do not overwrite') 'Invalid/unwritable output locations must fail without overwriting existing data'
+    } finally {
+        if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) }
+    }
+    'PASS: real output-directory write verification and probe cleanup (temporary files only)'
+}
+
+& {
+    $tree = $syntaxTrees['Start-TargetUpgrade.ps1']
+    $dirtyCheck = $tree.EndBlock.Statements | Where-Object {
+        $_ -is [System.Management.Automation.Language.IfStatementAst] -and
+            $_.Clauses[0].Item1.Extent.Text -eq '$SkipDirtyBitCheck'
+    } | Select-Object -First 1
+    Assert-Condition ($null -ne $dirtyCheck) 'Explicit dirty-bit bypass is missing'
+    $fixture = @{ Queries = 0; State = @{}; Result = $null; Dirty = $false; Error = $false }
+    function Get-UpgradeDiskDirtyState {
+        $fixture.Queries++
+        if ($fixture.Error) { throw 'Volume query denied' }
+        [pscustomobject]@{ Volume = 'C:'; IsDirty = $fixture.Dirty; Output = 'test dirty-bit evidence' }
+    }
+    function Set-UpgradeRegistryValue { param($Name, $Value, $Type) $fixture.State[$Name] = $Value }
+    function Add-PreCheckResult { param($Name, $Result, $Detail) $fixture.Result = [pscustomobject]$PSBoundParameters }
+    foreach ($skip in @($false, $true)) {
+        foreach ($case in @('Clean','Dirty','Unknown')) {
+            $fixture.Dirty = $case -eq 'Dirty'; $fixture.Error = $case -eq 'Unknown'
+            $before = $fixture.Queries; $SkipDirtyBitCheck = $skip
+            . ([scriptblock]::Create($dirtyCheck.Extent.Text))
+            if ($skip) {
+                Assert-Condition ($fixture.Queries -eq $before -and $fixture.Result.Result -eq 'WARN' -and $fixture.State.DirtyBitCheckStatus -eq 'Skipped') 'Dirty-bit override must perform no volume query and explicitly report WARN/Skipped'
+            } else {
+                $expected = if ($case -eq 'Clean') { 'PASS' } else { 'FAIL' }
+                Assert-Condition ($fixture.Queries -eq $before + 1 -and $fixture.Result.Result -eq $expected) 'Default dirty-bit checks must still block dirty and unknown volumes'
+            }
+        }
+    }
+    'PASS: explicit default-off dirty-bit bypass with no query/repair and unchanged clean/dirty/unknown gates'
+}
+
+& {
+    . (Get-TestFunction $syntaxTrees['OSUpgradeStatus.ps1'] 'Get-UpgradeVMwareToolsState')
+    $fixture = @{ VMware = $true; Installed = $true; Raw = '12.4.5.23787635'; RegistryVersion = ''; Service = 'Running'; Exit = 0; HasExecutable = $true; Results = @(); State = @{}; Warnings = @() }
+    $minimum = '12.0.0'
+    function Get-CimInstance {
+        param($ClassName, $OperationTimeoutSec, $ErrorAction)
+        [pscustomobject]@{ Manufacturer = $(if ($fixture.VMware) { 'VMware, Inc.' } else { 'Microsoft Corporation' }); Model = 'Virtual Machine' }
+    }
+    function Test-Path { param($LiteralPath, $ErrorAction) if ($LiteralPath -like '*.exe') { return $fixture.HasExecutable }; return $fixture.Installed }
+    function Get-ItemProperty { param($LiteralPath, $ErrorAction) [pscustomobject]@{ InstallPath = 'C:\VMware Tools'; Version = $fixture.RegistryVersion } }
+    function Join-Path { param($Path, $ChildPath) return 'VMwareToolboxCmd.exe' }
+    function VMwareToolboxCmd.exe { param([switch]$v) $global:LASTEXITCODE = $fixture.Exit; return $fixture.Raw }
+    function Get-Service { param($Name, $ErrorAction) if ($fixture.Service) { [pscustomobject]@{ Status = $fixture.Service } } }
+    function Write-Log { param($Message, $Level) if ($Level -eq 'WARN') { $fixture.Warnings += $Message } }
+    function Set-UpgradeRegistryValue { param($Name, $Value, $Type) $fixture.State[$Name] = $Value }
+    function Add-PreCheckResult { param($Name, $Result, $Detail) $fixture.Results += [pscustomobject]$PSBoundParameters }
+    $check = $syntaxTrees['Start-TargetUpgrade.ps1'].EndBlock.Statements | Where-Object {
+        $_ -is [System.Management.Automation.Language.TryStatementAst] -and
+            $_.Body.Extent.Text.Contains('$tools = Get-UpgradeVMwareToolsState')
+    } | Select-Object -First 1
+    $MinVMwareToolsVersion = $minimum
+    foreach ($case in @(
+        @{ VMware = $true; Installed = $true; Raw = '12.4.5.23787635'; Service = 'Running'; Result = 'WARN'; Version = '12.4.5.23787635' },
+        @{ VMware = $true; Installed = $true; Raw = '11.3.0'; Service = 'Running'; Result = 'FAIL'; Version = '11.3.0' },
+        @{ VMware = $true; Installed = $true; Raw = '12.4.5'; Service = 'Stopped'; Result = 'FAIL'; Version = '12.4.5' },
+        @{ VMware = $true; Installed = $true; Raw = 'unparseable'; Service = 'Running'; Result = 'FAIL'; Version = 'Unknown' },
+        @{ VMware = $true; Installed = $false; Raw = ''; Service = ''; Result = 'FAIL'; Version = 'NotInstalled' },
+        @{ VMware = $false; Installed = $false; Raw = ''; Service = ''; Result = 'PASS'; Version = 'NotInstalled' },
+        @{ VMware = $false; Installed = $true; Raw = '12.4.5'; Service = 'Running'; Result = 'WARN'; Version = '12.4.5' }
+    )) {
+        foreach ($name in @('VMware','Installed','Raw','Service')) { $fixture[$name] = $case[$name] }
+        $fixture.Results = @(); $fixture.Warnings = @()
+        . ([scriptblock]::Create($check.Extent.Text))
+        Assert-Condition ($fixture.Results.Count -eq 1 -and $fixture.Results[0].Result -eq $case.Result -and $fixture.State.VMwareToolsVersion -eq $case.Version) "VMware gate/version regression: $($case | ConvertTo-Json -Compress)"
+        if ($case.Installed) {
+            Assert-Condition (@($fixture.Warnings | Where-Object { $_ -like "VMware Tools detected: version=$($case.Version)*" }).Count -eq 1) 'Installed VMware Tools must always produce a visible version warning'
+        }
+    }
+    $fixture.VMware = $true; $fixture.Installed = $true; $fixture.RegistryVersion = '12.4.5'; $fixture.HasExecutable = $false
+    Assert-Condition (Get-UpgradeVMwareToolsState -MinimumVersion $minimum).MeetsMinimum 'Registry version fallback must preserve known installed version when CLI is absent'
+    $fixture.RegistryVersion = ''; $fixture.HasExecutable = $true; $fixture.Exit = 5
+    Assert-Condition (-not (Get-UpgradeVMwareToolsState -MinimumVersion $minimum).MeetsMinimum) 'Native version-query failure must not report a passing VMware gate'
+    $global:LASTEXITCODE = 0
+    'PASS: VMware version warnings, registry fallback, non-VMware leftovers, and preserved minimum/service blockers'
+}
+
+& {
+    . (Get-TestFunction $syntaxTrees['OSUpgradeStatus.ps1'] 'Get-UpgradeArtifactRoot')
+    $fixture = @{ Root = 'E:\Upgrade Data\Artifacts'; Backup = 'E:\Upgrade Data\Backup'; StatusPath = 'E:\Upgrade Data\upgrade_status.json'; State = 'Completed'; Reparse = $false; Removed = @(); Unregistered = @() }
+    function Get-ItemProperty {
+        param($Path, $Name, $ErrorAction)
+        [pscustomobject]@{ ArtifactRoot = $fixture.Root; BackupRoot = $fixture.Backup; StatusJsonPath = $fixture.StatusPath; Status = $fixture.State }
+    }
+    function Test-Path { param($Path, $LiteralPath) return $true }
+    function Get-Item { param($LiteralPath, [switch]$Force, $ErrorAction) [pscustomobject]@{ Attributes = $(if ($fixture.Reparse) { [IO.FileAttributes]::ReparsePoint } else { [IO.FileAttributes]::Directory }) } }
+    function Remove-Item { param($Path, [switch]$Recurse, [switch]$Force, $ErrorAction) $fixture.Removed += $Path }
+    function Unregister-ScheduledTask { param($TaskName, $Confirm, $ErrorAction) $fixture.Unregistered += $TaskName }
+    $cleanup = Join-Path $projectRoot 'ServerB-Target\Remove-UpgradeArtifacts.ps1'
+    & $cleanup | Out-Null
+    Assert-Condition ($fixture.Removed -contains $fixture.Root -and $fixture.Removed -contains $fixture.StatusPath) 'Cleanup must use persisted custom artifact/status paths'
+    Assert-Condition ($fixture.Removed -notcontains $fixture.Backup -and $fixture.Unregistered.Count -eq 4) 'Cleanup must preserve backups and remove the four known tasks'
+    foreach ($case in @('Active','Unknown','Reparse','BackupOverlap','BroadRoot')) {
+        $fixture.Removed = @(); $fixture.Unregistered = @()
+        $fixture.State = 'Completed'; $fixture.Root = 'E:\Upgrade Data\Artifacts'; $fixture.Backup = 'E:\Upgrade Data\Backup'; $fixture.Reparse = $false
+        switch ($case) {
+            'Active' { $fixture.State = 'InProgress' }
+            'Unknown' { $fixture.State = $null }
+            'Reparse' { $fixture.Reparse = $true }
+            'BackupOverlap' { $fixture.Backup = 'E:\Upgrade Data\Artifacts\Backup' }
+            'BroadRoot' { $fixture.Root = 'E:\' }
+        }
+        try { & $cleanup | Out-Null } catch {}
+        Assert-Condition ($fixture.Removed.Count -eq 0) "Cleanup must not delete files for $case configuration"
+    }
+    'PASS: custom cleanup paths, terminal gating, preserved backups, and broad/redirected/overlapping-path refusal (all removals mocked)'
+}
+
+& {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ("Upgrade Hooks O'Brien & " + [guid]::NewGuid().ToString('N'))
+    $artifacts = Join-Path $root 'Artifacts'
+    $scripts = Join-Path $artifacts 'Scripts'
+    $fixture = @{ ArtifactRoot = $artifacts; StatusJsonPath = (Join-Path $root 'status.json') }
+    try {
+        [IO.Directory]::CreateDirectory($scripts) | Out-Null
+        $probe = @'
+param([string]$CompletionHook)
+[pscustomobject]@{ Hook = $CompletionHook; ScriptPath = $PSCommandPath }
+'@
+        [IO.File]::WriteAllText((Join-Path $scripts 'Update-UpgradeStatus.ps1'), $probe)
+        function Get-ItemProperty { param($Path, $LiteralPath, $Name, $ErrorAction) [pscustomobject]$fixture }
+        function Test-Path {
+            param($Path, $LiteralPath, $ErrorAction)
+            $candidate = if ($LiteralPath) { $LiteralPath } else { $Path }
+            if ($candidate -eq 'HKLM:\SOFTWARE\OSUpgradeAutomation') { return $true }
+            Microsoft.PowerShell.Management\Test-Path -LiteralPath $candidate -ErrorAction Stop
+        }
+        foreach ($hook in @(@{ File = 'setupcomplete.cmd'; Name = 'OOBE' }, @{ File = 'setuprollback.cmd'; Name = 'Rollback' })) {
+            $lines = @(Get-Content -LiteralPath (Join-Path $projectRoot ('ServerB-Target\' + $hook.File)))
+            $command = $lines | Where-Object { $_ -like 'powershell.exe *' }
+            $scriptText = $command.Substring($command.IndexOf('-Command "') + 10).TrimEnd('"')
+            $result = & ([scriptblock]::Create($scriptText))
+            Assert-Condition ($result.Hook -eq $hook.Name -and $result.ScriptPath -eq (Join-Path $scripts 'Update-UpgradeStatus.ps1')) 'Setup hooks must resolve persisted storage safely, including spaces, apostrophes and ampersands'
+            Assert-Condition ($lines -contains 'exit /b %errorlevel%') 'Hook failures must propagate instead of returning success'
+        }
+        $tree = $syntaxTrees['Update-UpgradeStatus.ps1']
+        $logFunction = $tree.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Write-Log' }, $true)
+        $hookIf = $tree.EndBlock.Statements | Where-Object {
+            $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '$CompletionHook'
+        } | Select-Object -First 1
+        $bootstrap = [scriptblock]::Create('param([string]$BootstrapScriptDirectory)' + [Environment]::NewLine +
+            '$PSScriptRoot = $BootstrapScriptDirectory' + [Environment]::NewLine +
+            $tree.Extent.Text.Substring($tree.ParamBlock.Extent.EndOffset, $logFunction.Extent.EndOffset - $tree.ParamBlock.Extent.EndOffset) +
+            [Environment]::NewLine + $hookIf.Extent.Text)
+        foreach ($name in @('OOBE','Rollback')) {
+            $CompletionHook = $name
+            . $bootstrap -BootstrapScriptDirectory (Join-Path $projectRoot 'ServerB-Target')
+            $markerName = if ($name -eq 'OOBE') { 'postoobe.marker' } else { 'rollback.marker' }
+            Assert-Condition ([IO.File]::Exists((Join-Path $artifacts $markerName))) 'Real monitor bootstrap must write hook evidence beneath the selected artifact root'
+            Assert-Condition ($script:StatusJson -eq $fixture.StatusJsonPath -and $script:LogFile -eq (Join-Path $artifacts 'Logs\Update-UpgradeStatus.log')) 'Monitor log/status bootstrap must not fall back to hardcoded drives'
+        }
+    } finally {
+        if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) }
+    }
+    'PASS: both Setup hook commands and actual monitor bootstrap honor custom artifact roots and preserve marker/log placement'
+}
+
+& {
+    . (Get-TestFunction $syntaxTrees['OSUpgradeStatus.ps1'] 'ConvertTo-OverallUpgradePercent')
+    $prechecks = @(1..16 | ForEach-Object {
+        ConvertTo-OverallUpgradePercent -Phase 1 -StageNumber 1 -StagePercentComplete ([int](100.0 * $_ / 16))
+    })
+    $backups = @(1..8 | ForEach-Object {
+        ConvertTo-OverallUpgradePercent -Phase 2 -StageNumber 2 -StagePercentComplete ([int](100.0 * $_ / 8))
+    })
+    Assert-Condition (($prechecks -join ',') -eq '0,1,1,2,3,3,4,5,5,6,6,7,8,8,9,10') 'Published precheck percentage table differs from actual rounding'
+    Assert-Condition (($backups -join ',') -eq '11,13,15,17,19,21,23,25') 'Published backup percentage table differs from actual rounding'
+    foreach ($case in @(@{ Phase = 3; Start = 25; End = 50 }, @{ Phase = 4; Start = 50; End = 70 }, @{ Phase = 5; Start = 70; End = 85 }, @{ Phase = 6; Start = 85; End = 95 }, @{ Phase = 7; Start = 95; End = 99 })) {
+        Assert-Condition ((ConvertTo-OverallUpgradePercent -Phase $case.Phase -StageNumber 3 -StagePercentComplete 0) -eq $case.Start -and
+            (ConvertTo-OverallUpgradePercent -Phase $case.Phase -StageNumber 3 -StagePercentComplete 100) -eq $case.End) 'Documented phase endpoints differ from the actual workflow mapping'
+    }
+    'PASS: exact task-count percentages and Setup/validation range endpoints'
+}
+
+& {
+    $tree = $syntaxTrees['Start-RemoteUpgradeOrchestrator.ps1']
+    . (Get-TestFunction $tree 'Get-WinRMSessionParams')
+    . (Get-TestFunction $tree 'Read-RemoteStatusJsonViaWinRM')
+    . (Get-TestFunction $tree 'Get-RemoteUpgradeObservation')
+    $fixture = @{ Connections = @() }
+    function New-PSSessionOption {
+        param($OpenTimeout, $OperationTimeout, [switch]$SkipCACheck, [switch]$SkipCNCheck, [switch]$SkipRevocationCheck)
+        [pscustomobject]$PSBoundParameters
+    }
+    function Invoke-Command {
+        param($ComputerName, $Credential, $Authentication, [switch]$UseSSL, $Port, $SessionOption, $ScriptBlock, $ArgumentList, $ErrorAction)
+        $fixture.Connections += [pscustomobject]$PSBoundParameters
+        if ($ScriptBlock.ToString().Contains('$basePath')) {
+            return [pscustomobject]@{
+                ProducerStatus = [pscustomobject]@{ RunId = 'auth-test'; Phase = 7; Status = 'Completed' }
+                LiveState = [pscustomobject]@{ CurrentBuild = '20348'; SystemSetupInProgress = 0; OOBEInProgress = 0 }
+            }
+        }
+        return '{"RunId":"auth-test","Phase":3,"PercentComplete":50}'
+    }
+    function Start-Job { param($ScriptBlock, [object[]]$ArgumentList) [pscustomobject]@{ Output = (& $ScriptBlock @ArgumentList) } }
+    function Wait-Job { param($Job, $Timeout) return $Job }
+    function Receive-Job { param($Job, $ErrorVariable, $ErrorAction) return $Job.Output }
+    function Stop-Job { param($Job, $ErrorAction) }
+    function Remove-Job { param($Job, [switch]$Force, $ErrorAction) }
+    foreach ($account in @('', 'CONTOSO\UpgradeAdmin', 'TARGET01\UpgradeAdmin')) {
+        $Credential = if ($account) { [pscredential]::new($account, (ConvertTo-SecureString 'test-placeholder' -AsPlainText -Force)) } else { $null }
+        foreach ($transport in @('Http','Https','HttpsSkipCert')) {
+            $TargetComputer = 'target01.contoso.test'
+            $script:WinRMTransport = $transport
+            $parameters = Get-WinRMSessionParams
+            Assert-Condition ($parameters.Credential -eq $Credential -and [bool]$parameters.Authentication -eq [bool]$Credential) 'Domain and target-local credentials must remain unchanged in the staging-session builder'
+            $json = Read-RemoteStatusJsonViaWinRM -ComputerName $TargetComputer -Cred $Credential -JsonPath 'E:\Upgrade Data\current.json' -Transport $transport
+            $observation = Get-RemoteUpgradeObservation -ComputerName $TargetComputer -Cred $Credential -JsonPath 'E:\Upgrade Data\current.json' -Transport $transport
+            Assert-Condition (($json | ConvertFrom-Json).Phase -eq 3 -and $observation.LiveState.CurrentBuild -eq '20348') 'Both account modes must support status and final OS-state reads in the mocked endpoint'
+            foreach ($connection in @($fixture.Connections | Select-Object -Last 2)) {
+                Assert-Condition ($connection.Credential -eq $Credential) 'A domain/local credential must not be rewritten or silently replaced by the orchestrator account'
+                Assert-Condition ([bool]$connection.Authentication -eq [bool]$Credential) 'Implicit current-user authentication must remain unchanged'
+                if ($Credential) { Assert-Condition ($connection.Authentication -eq 'Negotiate') 'Explicit domain/local accounts must use Negotiate consistently' }
+                Assert-Condition ([bool]$connection.UseSSL -eq ($transport -ne 'Http')) 'Identity selection must not alter HTTP/HTTPS policy'
+                Assert-Condition ([bool]$connection.SessionOption.SkipCACheck -eq ($transport -eq 'HttpsSkipCert')) 'Local credentials must never implicitly bypass TLS validation'
+            }
+        }
+    }
+    $script:WinRMTransport = $null
+    'PASS: integrated AD, explicit domain and target-local account parameter consistency across HTTP/HTTPS and both status readers (mocked)'
+}
+
+& {
+    $tree = $syntaxTrees['Start-TargetUpgrade.ps1']
+    $handoff = $tree.EndBlock.Statements | Where-Object {
+        $_ -is [System.Management.Automation.Language.TryStatementAst] -and
+            $_.Body.Extent.Text.Contains('$osInfo      = Get-CimInstance')
+    } | Select-Object -First 1
+    Assert-Condition ($null -ne $handoff) 'Target task/staging failure guard is missing'
+    $fixture = @{ Terminal = $null; Messages = @() }
+    function Get-CimInstance { param($ClassName) throw 'Injected baseline query failure before Setup handoff' }
+    function Get-UpgradeRegistryValue { param($Name, $Default) switch ($Name) { 'Status' { 'InProgress' } 'Phase' { 2 } 'PhaseName' { 'State & Policy Backup' } default { $Default } } }
+    function Set-Phase { param($Phase, $PhaseName, $Status, $ProgressSource, $ProgressFreshness, $Notes) $fixture.Terminal = [pscustomobject]$PSBoundParameters }
+    function Write-Log { param($Message, $Level) $fixture.Messages += $Message }
+    $script:KickoffMutex = New-TestMutex
+    $kickoffLockTaken = $true
+    $caught = $false
+    try { . ([scriptblock]::Create($handoff.Extent.Text)) } catch { $caught = $_.Exception.Message -like '*Injected baseline query failure*' }
+    Assert-Condition ($caught -and $fixture.Terminal.Status -eq 'Failed' -and $fixture.Terminal.Phase -eq 2 -and $fixture.Terminal.Notes -like '*State & Policy Backup*Injected baseline query failure*') 'An unexpected task/staging error must preserve the failure phase and diagnostic, not leave InProgress forever'
+    $controlled = @($tree.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.IfStatementAst] -and
+            $node.Clauses[0].Item1.Extent.Text -eq '$UseControlledReboot'
+    }, $true) | Where-Object { $_.Extent.Text.Contains('Restart-Computer') })[0]
+    $fixture.Restarts = 0; $fixture.TaskResult = 1
+    function Get-Process { param($Name, $ErrorAction) return $null }
+    function Get-ScheduledTaskInfo { param($TaskName, $ErrorAction) [pscustomobject]@{ LastTaskResult = $fixture.TaskResult } }
+    function Start-Sleep { param($Seconds) }
+    function Restart-Computer { param([switch]$Force) $fixture.Restarts++ }
+    $UseControlledReboot = $true
+    foreach ($result in @(1,1618,267009,0,3010)) {
+        $fixture.TaskResult = $result
+        $before = $fixture.Restarts
+        $caught = $false
+        try { . ([scriptblock]::Create($controlled.Extent.Text)) } catch { $caught = $true }
+        Assert-Condition (($fixture.Restarts -gt $before) -eq ($result -in @(0,3010))) 'Controlled reboot must require a successful/reboot-required Setup task result'
+        Assert-Condition ($caught -eq ($result -notin @(0,3010))) 'A failed/running Setup task must explicitly refuse controlled reboot'
+    }
+    'PASS: target handoff failures are terminal/actionable and failed/running Setup tasks cannot trigger controlled reboot'
+}
+
+& {
+    $tree = $syntaxTrees['Start-TargetUpgrade.ps1']
+    $sfcCheck = $tree.EndBlock.Statements | Where-Object {
+        $_ -is [System.Management.Automation.Language.TryStatementAst] -and $_.Body.Extent.Text.Contains('$sfcScanStart = Get-Date')
+    } | Select-Object -First 1
+    $fixture = @{ Text = ''; Result = $null }
+    $script:LogDir = [IO.Path]::GetTempPath(); $script:RunStamp = 'mock-sfc'
+    function sfc.exe { param([switch]$scannow) $fixture.Text }
+    function Test-Path { param($Path) return $true }
+    function Get-Content {
+        param($Path, $Tail, $ErrorAction)
+        '2000-01-01 10:00:00, Info CSI [SR] Cannot repair old file'
+        "$(Get-Date -Date (Get-Date).AddSeconds(1) -Format 'yyyy-MM-dd HH:mm:ss'), Info CSI [SR] Cannot repair current file"
+    }
+    function Add-Content { param($Path, $Value, $Encoding) }
+    function Write-Log { param($Message, $Level) }
+    function Add-PreCheckResult { param($Name, $Result, $Detail) $fixture.Result = [pscustomobject]$PSBoundParameters }
+    $fixture.Text = [string]::Join([char]0, 'Windows Resource Protection did not find any integrity violations.'.ToCharArray())
+    . ([scriptblock]::Create($sfcCheck.Extent.Text))
+    Assert-Condition ($fixture.Result.Result -eq 'PASS') 'NUL-padded SFC console text must not become an unexplained inconclusive result'
+    $fixture.Text = 'Windows Resource Protection found corrupt files and successfully repaired them.'
+    . ([scriptblock]::Create($sfcCheck.Extent.Text))
+    Assert-Condition ($fixture.Result.Result -eq 'FAIL' -and $fixture.Result.Detail -like '*entries this run: 1*') 'CBS timestamp must survive the second regex match and only count current-run repair evidence'
+    'PASS: SFC NUL-text normalization and timestamp-correct current-run CBS evidence'
+}
+
+& {
+    . (Get-TestFunction $syntaxTrees['OSUpgradeStatus.ps1'] 'Resolve-UpgradeTargetPaths')
+    function Get-UpgradeExecutionIdentity { 'CONTOSO\UpgradeAdmin' }
+    $tree = $syntaxTrees['Start-RemoteUpgradeOrchestrator.ps1']
+    $configurationCommand = $tree.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and
+            $node.GetCommandName() -eq 'Invoke-Command' -and $node.Extent.Text.Contains('$PathsDefinition')
+    }, $true)
+    Assert-Condition ($null -ne $configurationCommand) 'Remote path/privilege preflight must run before staging'
+    $fixture = @{ Connections = 0; Denied = $false; Messages = @() }
+    function Test-Path { param($LiteralPath, $PathType, $ErrorAction) return $true }
+    function Get-PSDrive { param($Name, $PSProvider, $ErrorAction) [pscustomobject]@{ DisplayRoot = '' } }
+    function Invoke-Command {
+        param($ComputerName, $Credential, $Authentication, $ScriptBlock, [object[]]$ArgumentList, $ErrorAction)
+        $fixture.Connections++
+        if ($fixture.Denied) { throw 'Target access denied; prior upgrade state cannot be read' }
+        & $ScriptBlock @ArgumentList
+    }
+    function Write-Log { param($Message, $Level) $fixture.Messages += $Message }
+    $sessionParams = @{ ComputerName = 'mock-target' }
+    $TargetDataRoot = 'E:\OSUpgrade'; $BackupRoot = ''; $StatusJsonPath = ''; $RemoteStagingPath = 'E:\OSUpgrade\Staging'
+    $resolved = & ([scriptblock]::Create($configurationCommand.Extent.Text))
+    Assert-Condition ($resolved.ExecutionIdentity -eq 'CONTOSO\UpgradeAdmin' -and $resolved.BackupRoot -eq 'E:\OSUpgrade\Backup' -and $resolved.StatusJsonPath -eq 'E:\OSUpgrade\upgrade_status.json') 'Actual preflight argument transfer must derive all target output paths, not use orchestrator-local defaults'
+    $resumeBlock = $tree.EndBlock.Statements | Where-Object {
+        $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '$resumeExisting'
+    } | Select-Object -First 1
+    $resumeExisting = $true
+    $existing = [pscustomobject]@{ StatusJsonPath = $resolved.StatusJsonPath; BackupRoot = $resolved.BackupRoot; ArtifactRoot = $resolved.ArtifactRoot; TargetDataRoot = $resolved.TargetDataRoot }
+    $TargetDataRoot = ''; $BackupRoot = ''; $StatusJsonPath = ''
+    $before = $fixture.Connections
+    . ([scriptblock]::Create($resumeBlock.Extent.Text))
+    Assert-Condition ($StatusJsonPath -eq $existing.StatusJsonPath -and $BackupRoot -eq $existing.BackupRoot -and $fixture.Connections -eq $before) 'Resume must reuse persisted custom paths without staging or running a fresh preflight'
+    foreach ($case in @('Status','Backup','Root')) {
+        $StatusJsonPath = ''; $BackupRoot = ''; $TargetDataRoot = ''
+        switch ($case) { 'Status' { $StatusJsonPath = 'F:\Other\status.json' } 'Backup' { $BackupRoot = 'F:\Other\Backup' } 'Root' { $TargetDataRoot = 'F:\Other' } }
+        $caught = $false
+        try { . ([scriptblock]::Create($resumeBlock.Extent.Text)) } catch { $caught = $true }
+        Assert-Condition $caught 'Conflicting resume relocation must not silently monitor or clean the wrong path'
+    }
+    $inspection = $tree.EndBlock.Statements | Where-Object {
+        $_ -is [System.Management.Automation.Language.TryStatementAst] -and $_.Body.Extent.Text.Contains('$existing = Invoke-Command')
+    } | Select-Object -First 1
+    $fixture.Denied = $true
+    $caught = $false
+    try { . ([scriptblock]::Create($inspection.Extent.Text)) } catch { $caught = $true }
+    Assert-Condition ($caught -and @($fixture.Messages | Where-Object { $_ -like '*No staging or Setup launch will be attempted*' }).Count -eq 1) 'Unreadable prior state must fail closed instead of assuming no existing upgrade'
+    $exitGate = $tree.EndBlock.Statements | Where-Object {
+        $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '-not $upgradeKickoffOk'
+    } | Select-Object -First 1
+    Assert-Condition ($exitGate.Extent.Text -match 'exit 1') 'Failed kickoff/prechecks must return a nonzero process outcome'
+    'PASS: actual remote path preflight transfer, persisted resume paths, relocation refusal, and fail-closed prior-state inspection'
+}
+
+& {
+    . (Get-TestFunction $syntaxTrees['OSUpgradeStatus.ps1'] 'Get-UpgradeExecutionIdentity')
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $expectedName = $identity.Name
+        $isAdministrator = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } finally { $identity.Dispose() }
+    $actualName = $null
+    $failure = $null
+    try { $actualName = Get-UpgradeExecutionIdentity } catch { $failure = $_.Exception.Message }
+    if ($isAdministrator) {
+        Assert-Condition ($actualName -eq $expectedName -and -not $failure) 'Administrative-token preflight must preserve the authenticated Windows identity'
+    } else {
+        Assert-Condition ($null -eq $actualName -and $failure -like '*does not have a full administrative token*') 'A filtered/non-administrative token must receive an explicit authorization failure'
+    }
+    'PASS: actual local administrative-token gate matches Windows identity metadata (no privilege or policy changes)'
 }
 
 "PASS: all $($syntaxTrees.Count) PowerShell files parse; no upgrades, network calls or registry writes performed"

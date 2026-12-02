@@ -9,12 +9,9 @@ REM Invoked automatically by Windows Setup (setup.exe /PostOOBE) once the new OS
 REM completes OOBE/specialize processing. Creates a marker file that
 REM Update-UpgradeStatus.ps1 watches for to know the upgrade has reached the
 REM Second Boot (OOBE) phase, then immediately runs the status-update script so
-REM the registry + D:\upgrade_status.json reflect it right away (rather than
-REM waiting up to 5 minutes for the next scheduled poll).
+REM the registry and configured status JSON reflect it right away. The
+REM persistent artifact path is recorded by Start-TargetUpgrade.ps1.
 REM =============================================================================
 
-echo %DATE% %TIME% > "C:\ProgramData\OSUpgradeAutomation\postoobe.marker"
-
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\OSUpgradeAutomation\Scripts\Update-UpgradeStatus.ps1"
-
-exit /b 0
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $root=(Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\OSUpgradeAutomation' -Name ArtifactRoot -ErrorAction Stop).ArtifactRoot; if (-not $root) { throw 'ArtifactRoot is missing; cannot run the Setup completion hook.' }; & (Join-Path $root 'Scripts\Update-UpgradeStatus.ps1') -CompletionHook OOBE"
+exit /b %errorlevel%

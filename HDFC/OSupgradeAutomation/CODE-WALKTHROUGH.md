@@ -63,6 +63,8 @@ Important values include:
 | `SourceBuild` | Windows build before Setup starts |
 | `TargetBuild` | Build extracted from the selected WIM/ESD image |
 | `StatusJsonPath` | Location of the externally readable JSON status file |
+| `TargetDataRoot` / `ArtifactRoot` / `BackupRoot` | Persisted target storage configuration, reused by monitoring, Setup hooks and cleanup |
+| `VMwareToolsVersion` / `VMwareToolsCheckStatus` | Installed guest-tools version and compatibility-check outcome, including an explicit version warning |
 | `BackupFolder` | Timestamped backup folder for this run |
 | `StartTime` / `LastUpdated` | Run and latest-state timestamps |
 | `Notes` | Current detailed status or failure reason |
@@ -114,6 +116,128 @@ C:\ProgramData\OSUpgradeAutomation\
 
 Backups and the durable progress history are stored separately under
 `D:\UpgradeBackup`. Automatic cleanup never deletes that backup root.
+These are defaults, not required drive letters. The complete storage override
+and percentage reference below describes the supported alternatives.
+
+### Target storage overrides
+
+| Parameter | Default when no override is supplied | Scope |
+|---|---|---|
+| `RemoteStagingPath` | `C:\Temp\OSUpgradeStaging` | Initial companion-file copy on Server B; independently configurable |
+| `TargetDataRoot` | Not set | Sets defaults for all persistent automation output on Server B |
+| `BackupRoot` | `D:\UpgradeBackup` | Explicit backup-directory override; must remain on a non-system drive |
+| `StatusJsonPath` | `D:\upgrade_status.json` | Explicit target status-file override |
+| `IsoFolder` | `D:\ISO` | Input media location; must be changed separately if D: is absent |
+| `LocalStatusMirrorPath` | Beside orchestrator logs under Server A's ProgramData | Server A only; does not change target paths |
+
+With `-TargetDataRoot 'E:\OSUpgrade'`, the persistent layout becomes:
+
+```text
+E:\OSUpgrade\
+  Artifacts\
+    Scripts\
+    Logs\
+    postoobe.marker
+    rollback.marker
+  Backup\
+    PreCheckReport_<run>.log
+    <run>\
+  upgrade_status.json
+```
+
+Explicit `BackupRoot` and `StatusJsonPath` take precedence over root-derived
+defaults; omitted values retain the legacy layout when no root is supplied.
+Scheduled tasks, both CMD hooks, marker files, profile inventories, monitor
+recovery, JSON readers and cleanup use the recorded configuration. The hooks
+propagate failure codes rather than unconditionally returning success.
+Resume reuses the recorded paths and refuses conflicting relocation parameters.
+
+Paths must be absolute local drive paths, not UNC shares, session-mapped
+network drives, drive roots, or environment-variable expressions. Staging,
+artifact and backup directories must not overlap. The target checks drive
+availability and verifies output-directory write access before long-running
+prechecks/Setup; it reports the execution identity and resolved paths.
+SYSTEM must also have access to the selected runtime/media/output locations.
+Choose a dedicated artifact directory, not one containing unrelated data.
+Cleanup rejects broad/redirected artifact paths and backup overlap; it retains
+the backup and staging directories. A missing status is not a terminal result
+and does not authorize automatic cleanup.
+
+This does not relocate Windows-owned registry hives, Panther/CBS logs, or
+`Windows.old`. `wbadmin` places System State data in the selected backup
+volume's Windows-managed `WindowsImageBackup` structure, not an arbitrary
+subfolder. No second local backup volume means the existing non-system-drive
+backup requirement cannot be satisfied by a path override alone.
+
+Example on Server A, after approval (this starts the target upgrade):
+
+```powershell
+$cred = Get-Credential 'SERVERB\UpgradeAdmin'
+.\ServerA-Orchestrator\Start-RemoteUpgradeOrchestrator.ps1 `
+    -TargetComputer 'SERVERB.contoso.com' -Credential $cred -UseSSL `
+    -RemoteStagingPath 'E:\OSUpgrade\Staging' `
+    -TargetDataRoot 'E:\OSUpgrade' -IsoFolder 'E:\ISO'
+```
+
+For exceptional, approved dirty-bit bypass only, append `-SkipDirtyBitCheck`.
+This logs WARN/Skipped and performs no dirty-bit query or repair. The bypass
+does not disable free-space, pending-reboot, DISM/SFC, media, or backup checks.
+
+### Percentage-to-task reference
+
+Percentages measure fixed workflow weights and completed checks/tasks, not
+elapsed time. They do not predict remaining minutes or mirror Setup's UI.
+A skipped/not-applicable check counts as evaluated work, not successful
+validation or a completed backup artifact.
+
+| Overall percentage | Work represented |
+|---|---|
+| Before initial progress | Connection/authentication, storage validation and staging; no separate percentage allocation |
+| 0-10% | Sixteen readiness checks, with the aggregate blocking gate evaluated afterward |
+| 10-25% | Eight backup work units |
+| 25-50% | Downlevel Setup on the source OS |
+| 50-70% | Safe OS workflow range; live telemetry is normally unavailable and the last confirmed value is retained |
+| 70-85% | First Boot migration/configuration |
+| 85-95% | Second Boot/OOBE; 95% marks Setup completion evidence, not final success |
+| 95% while validating | Build, edition, activation, services and retained-configuration validation; no invented time-based increments |
+| 100% | `Completed`/`CompletedWithWarnings`, with Server A independently verifying live build/Setup flags before reporting success |
+
+The actual task-count rounding produces these milestones:
+
+| Readiness check completed, in execution order | Overall % |
+|---|---:|
+| Domain Controller guard | 0 |
+| Failover Cluster guard | 1 |
+| System-drive free space | 1 |
+| Disk dirty bits (or explicit skipped result) | 2 |
+| Pending reboot | 3 |
+| DISM ScanHealth | 3 |
+| SFC /scannow | 4 |
+| Locate/mount ISO and setup.exe | 5 |
+| ISO edition/install-type match | 5 |
+| Target build newer than installed build | 6 |
+| Activation/licensing | 6 |
+| Patch currency | 7 |
+| VMware Tools | 8 |
+| RDS Session Host licensing | 8 |
+| User profile inventory/duration warning | 9 |
+| Orphaned-profile check; then aggregate gate | 10 |
+
+| Backup work unit completed | Overall % |
+|---|---:|
+| Services snapshot | 11 |
+| Registry hives, including HKU\.DEFAULT | 13 |
+| Local GPO folder copy | 15 |
+| LGPO export or unavailable-tool result | 17 |
+| Security-policy export | 19 |
+| gpresult report | 21 |
+| RDS licensing DB backup or not-applicable result | 23 |
+| System State backup or explicit skip result | 25 |
+
+A lengthy DISM/SFC/backup unit can leave the number unchanged while it runs.
+Safe OS and brief boot phases may appear only in recovered Setup history;
+the bar is never animated just to simulate progress. Failure/rollback retains
+the achieved high-water percentage and reports its failure separately.
 
 ## 3. Server A Orchestrator
 
@@ -134,6 +258,7 @@ The following values are passed to the target script:
 - `MinFreeSpaceGB`: minimum free space required on the system drive.
 - `BackupRoot`: non-system-drive backup root.
 - `StatusJsonPath`: registry-state JSON mirror.
+- `TargetDataRoot`: shared persistent target storage root; detailed precedence above.
 - `RetentionDays`: delay from kickoff until the one-time cleanup task runs.
 - `DisableAutoCleanup`: prevents cleanup-task registration.
 - `SkipPatchCheckLab`: changes a patch failure to a warning.
@@ -145,6 +270,7 @@ The following values are passed to the target script:
   profile-count bypass is needed.
 - `SkipPendingFileRenameCheck`: bypasses only the `PendingFileRenameOperations`
   blocker. It still reports operations and does not delete the registry value.
+- `SkipDirtyBitCheck`: explicitly bypasses only dirty-bit validation with WARN/Skipped.
 - `MinVMwareToolsVersion`: minimum accepted Tools version on VMware.
 - `UseControlledReboot`: adds `/NoReboot` and lets the target script restart.
 - `MaxPatchAgeDays`: hotfix-age fallback threshold.
@@ -313,10 +439,12 @@ orphaned-profile failures receive specialized remediation. The re-run command
 is reconstructed from the actual bound parameters, preserving switches,
 numbers, strings, and credential handling.
 
-Important behavior: after this banner, `$upgradeKickoffOk` remains false and
-the script executes `return`. It does not explicitly `exit 1`; therefore a
-caller relying on the process exit code may not receive a nonzero precheck
-failure code.
+After a failed precheck/kickoff banner, Server A exits `1`. Unexpected errors
+while inspecting prior state fail closed instead of assuming it is safe to
+launch Setup. Errors during target script staging/task registration/handoff
+publish a terminal failure with the last phase and actionable log paths.
+Reports, media mounts or backups may already exist when a run stops; messages
+do not incorrectly claim that nothing changed.
 
 ### 3.8 Status acquisition channels
 
@@ -436,7 +564,8 @@ File: `ServerB-Target/Start-TargetUpgrade.ps1`
 
 ### 4.1 Bootstrap and helper behavior
 
-The script creates its ProgramData directories before performing checks. Its
+The script resolves/validates storage and a full target administrative token,
+then verifies output-directory write access before performing checks. Its
 master log receives a timestamp unique to this invocation.
 
 The script requires and dot-sources `OSUpgradeStatus.ps1`; the recurring
@@ -508,6 +637,9 @@ volume must be included. Localized output can use the typed
 `Win32_Volume.DirtyBitSet` value. A dirty volume, failed command, or unknown
 result blocks the upgrade. No `dirty set`, dirty-bit clearing, CHKDSK repair, or
 automatic reboot is performed; repairs require an approved maintenance action.
+`-SkipDirtyBitCheck` is an explicit exception: the check reports WARN/Skipped
+without calling `fsutil` or changing volume state. The same 16-check accounting
+is retained and the bypass is visible in JSON, logs and the final summary.
 
 **Pending reboot:** the code checks the CBS `RebootPending` key, Windows Update
 `RebootRequired`, and `PendingFileRenameOperations`. All findings block by
@@ -535,6 +667,10 @@ DISM repair. This sequence is intentionally unchanged.
 lines for scan-period `[SR]` corruption entries. A clean SFC summary passes.
 Either repaired or unrepaired corruption blocks so the operator must verify a
 subsequent clean scan. Inconclusive execution warns.
+NUL-padded console text is normalized before classification, and CBS timestamp
+parsing retains its first regex match with a typed DateTime output parameter.
+This avoids silently losing current-scan evidence or treating a readable clean
+SFC message as inconclusive. DISM repair is still not invoked automatically.
 
 **ISO resolution:** `Get-OrMountIso` requires the folder and at least one ISO.
 When several exist, the first alphabetically is used. It queries that exact
@@ -561,8 +697,14 @@ the newest `Get-HotFix` date is compared with `MaxPatchAgeDays`. The lab switch
 changes a detected patch blocker to a warning.
 
 **VMware Tools:** VMware hardware requires the registry installation, a parsed
-version at or above the minimum, and a running `VMTools` service. Hyper-V and
-non-VMware machines pass as not applicable.
+version at or above the minimum, and a running `VMTools` service. Whenever
+Tools are installed, the console warns with the detected version, service
+state and configured minimum so the virtualization owner can verify target-OS
+compatibility. A known registry version can back up a missing CLI.
+Meeting the minimum is WARN (version/compatibility notice); below-minimum,
+missing/stopped service, or unknown version on VMware still FAIL as before.
+Non-VMware hosts with leftover Tools also WARN; hosts without Tools PASS as
+not applicable. The version and check outcome are persisted in status.
 
 **RDS Session Host licensing:** when the role exists, configured CAL servers
 are queried in separate 15-second jobs. Their builds are compared with the
@@ -659,8 +801,9 @@ start time, ISO path, and JSON path. If media inspection did not already set a
 target build, it attempts a fallback read of image index 1.
 
 The shared status helper, status engine, cleanup script, CMD hooks, and optional LGPO executable are
-copied from staging into `C:\ProgramData\OSUpgradeAutomation\Scripts`. This is
-the stable path used across reboots.
+copied from staging into the configured `ArtifactRoot\Scripts`. This stable
+path is recorded before Setup starts and survives the reboot sequence.
+Missing required companions stop the handoff; optional LGPO remains a warning.
 
 ### 4.8 Task registration
 
@@ -841,9 +984,10 @@ completion-evidence path.
 
 ### 6.1 `setupcomplete.cmd`
 
-Windows Setup requires the exact filename for `/PostOOBE`. The file disables
-command echo, writes the current date/time into `postoobe.marker`, runs the
-status engine synchronously, and returns exit code zero.
+Windows Setup requires the exact filename for `/PostOOBE`. The file resolves
+`ArtifactRoot` from the upgrade registry and invokes the monitor with
+`-CompletionHook OOBE`. The monitor writes the UTC marker at the configured
+location before evaluating completion; the CMD hook propagates its exit code.
 
 The marker is durable evidence that the hook fired. The immediate PowerShell
 call avoids waiting up to one minute for the recurring monitor.
@@ -851,17 +995,18 @@ call avoids waiting up to one minute for the recurring monitor.
 ### 6.2 `setuprollback.cmd`
 
 This is structurally identical but is registered with `/PostRollback`. It
-writes `rollback.marker`, invokes the status engine, and returns zero. The
+invokes the monitor with `-CompletionHook Rollback`, writes the configured
+`rollback.marker`, and propagates errors rather than returning false success. The
 engine sees rollback before normal build-based logic and writes Phase 99.
 
 ## 7. Cleanup Script
 
 File: `ServerB-Target/Remove-UpgradeArtifacts.ps1`
 
-The script reads Status and StatusJsonPath before deleting the registry. Its
+The script reads Status, ArtifactRoot, BackupRoot and StatusJsonPath before deleting the registry. Its
 terminal allow-list is `Completed`, `CompletedWithWarnings`, and `Failed`.
 
-Without `-Force`, a known nonterminal state causes cleanup to skip all data
+Without `-Force`, a nonterminal or missing state causes cleanup to skip all data
 deletion. It unregisters only the one-time cleanup task so it does not keep
 firing.
 
@@ -870,7 +1015,7 @@ For an allowed or forced cleanup, it attempts each operation independently:
 1. Unregister all four task names.
 2. Delete the configured status JSON.
 3. Delete the shared registry root.
-4. Delete `C:\ProgramData\OSUpgradeAutomation`.
+4. Delete only the validated configured artifact directory, never the storage root, staging directory or backup root.
 
 Failures are printed but do not stop later cleanup steps. The currently
 executing cleanup script can keep part of its own directory open, so an

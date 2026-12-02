@@ -4,7 +4,8 @@
     phase of the in-place upgrade is active, reads Microsoft's MoSetup
     SetupProgress counter when available, and writes the result to BOTH the registry
     (HKLM:\SOFTWARE\OSUpgradeAutomation) and the JSON status file
-    (D:\upgrade_status.json) so Server A can read it either way.
+    (D:\upgrade_status.json by default) so Server A can read it either way.
+    Runtime paths are loaded from the configuration recorded before Setup.
 
 .DESCRIPTION
     Phase model (kept identical to the numbers used by Start-TargetUpgrade.ps1
@@ -28,25 +29,28 @@
 
 [CmdletBinding()]
 param(
-    [switch]$RebootInitiated
+    [switch]$RebootInitiated,
+    [ValidateSet("OOBE","Rollback")][string]$CompletionHook
 )
 
 $ErrorActionPreference = "Stop"
 
 # --- Shared constants (must match Start-TargetUpgrade.ps1) -------------------
 $script:RegRoot     = "HKLM:\SOFTWARE\OSUpgradeAutomation"
-$script:BaseDir     = "C:\ProgramData\OSUpgradeAutomation"
+$script:StatusHelper = Join-Path $PSScriptRoot "OSUpgradeStatus.ps1"
+if (-not (Test-Path -LiteralPath $script:StatusHelper)) { throw "Required shared status helper not found: $script:StatusHelper" }
+. $script:StatusHelper
+$script:BaseDir     = Get-UpgradeArtifactRoot -ScriptDirectory $PSScriptRoot
 $script:ScriptsDir  = Join-Path $script:BaseDir "Scripts"
 $script:LogDir      = Join-Path $script:BaseDir "Logs"
 $script:MarkerOOBE  = Join-Path $script:BaseDir "postoobe.marker"
 $script:MarkerRB    = Join-Path $script:BaseDir "rollback.marker"
 $script:LogFile     = Join-Path $script:LogDir "Update-UpgradeStatus.log"
-$script:StatusHelper = Join-Path $script:ScriptsDir "OSUpgradeStatus.ps1"
 
 # StatusJsonPath is read back from the registry (written by Start-TargetUpgrade.ps1)
 # so this script does not need its own parameter to stay in sync.
 $script:StatusJson = (Get-ItemProperty $script:RegRoot -Name "StatusJsonPath" -ErrorAction SilentlyContinue).StatusJsonPath
-if (-not $script:StatusJson) { $script:StatusJson = "D:\upgrade_status.json" }
+if (-not $script:StatusJson) { throw "StatusJsonPath is missing from upgrade configuration; refusing to publish to an assumed drive." }
 
 if (-not (Test-Path $script:LogDir)) { New-Item -ItemType Directory -Path $script:LogDir -Force | Out-Null }
 
@@ -54,6 +58,12 @@ function Write-Log {
     param([string]$Message, [string]$Level = "INFO")
     $line = "[{0}] [{1}] {2}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Level, $Message
     Add-Content -Path $script:LogFile -Value $line -Encoding UTF8
+}
+
+if ($CompletionHook) {
+    $marker = if ($CompletionHook -eq "OOBE") { $script:MarkerOOBE } else { $script:MarkerRB }
+    Set-Content -LiteralPath $marker -Value ([DateTimeOffset]::UtcNow.ToString("o")) -Encoding UTF8 -ErrorAction Stop
+    Write-Log "Windows Setup $CompletionHook hook recorded at $marker."
 }
 
 # =============================================================================
@@ -171,11 +181,6 @@ function Update-SetupPhaseHistory {
     Set-UpgradeRegistryValue -Name "SetupLogScanSignature" -Value $signature
     return $combined
 }
-
-if (-not (Test-Path $script:StatusHelper)) {
-    throw "Required shared status helper not found: $script:StatusHelper"
-}
-. $script:StatusHelper
 
 # =============================================================================
 # Post-Upgrade Validation (Phase 7). Defined here - BEFORE the Main section -

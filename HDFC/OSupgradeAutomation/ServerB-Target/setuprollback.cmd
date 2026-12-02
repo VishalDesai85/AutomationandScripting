@@ -9,12 +9,9 @@ REM
 REM Invoked automatically by Windows Setup (setup.exe /PostRollback) ONLY if
 REM the upgrade fails and Windows automatically rolls back to the previous OS.
 REM Creates a marker file, then runs the status-update script immediately so
-REM the registry + D:\upgrade_status.json flip to Failed/RolledBack right away
+REM the registry and configured status JSON flip to Failed/RolledBack right away
 REM instead of appearing "stuck" to the Server A monitoring loop.
 REM =============================================================================
 
-echo %DATE% %TIME% > "C:\ProgramData\OSUpgradeAutomation\rollback.marker"
-
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\OSUpgradeAutomation\Scripts\Update-UpgradeStatus.ps1"
-
-exit /b 0
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $root=(Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\OSUpgradeAutomation' -Name ArtifactRoot -ErrorAction Stop).ArtifactRoot; if (-not $root) { throw 'ArtifactRoot is missing; cannot run the Setup rollback hook.' }; & (Join-Path $root 'Scripts\Update-UpgradeStatus.ps1') -CompletionHook Rollback"
+exit /b %errorlevel%

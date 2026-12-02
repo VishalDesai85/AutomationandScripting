@@ -35,6 +35,156 @@ function Get-UpgradeRegistryValue {
     return $Default
 }
 
+function Resolve-UpgradeTargetPaths {
+    param(
+        [string]$TargetDataRoot = "",
+        [string]$BackupRoot = "",
+        [string]$StatusJsonPath = "",
+        [string]$RemoteStagingPath = "",
+        [switch]$CheckDrives
+    )
+
+    function Get-LocalPath {
+        param([string]$Value, [string]$Name)
+        if ($Value -notmatch '^[A-Za-z]:\\' -or $Value -match '[\x00-\x1f"*?<>|%]' -or $Value.Substring(2).Contains(':')) {
+            throw "$Name must be an absolute local drive path (for example E:\OSUpgrade); UNC, relative, wildcard and environment-variable paths are not supported: '$Value'."
+        }
+        foreach ($part in $Value.Substring(3).Split('\')) {
+            if ($part.EndsWith('.') -or $part.EndsWith(' ') -or $part -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)') {
+                throw "$Name contains an unsafe Windows path component: '$Value'."
+            }
+        }
+        $fullPath = [IO.Path]::GetFullPath($Value).TrimEnd('\')
+        if ($fullPath -match '^[A-Za-z]:$') { throw "$Name must not be a drive root: '$Value'." }
+        return $fullPath
+    }
+
+    $dataRoot = if ($TargetDataRoot) { Get-LocalPath $TargetDataRoot "TargetDataRoot" } else { "" }
+    $artifactRoot = if ($dataRoot) { [IO.Path]::Combine($dataRoot, "Artifacts") } else {
+        Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) "OSUpgradeAutomation"
+    }
+    if (-not $BackupRoot) {
+        $BackupRoot = if ($dataRoot) { [IO.Path]::Combine($dataRoot, "Backup") } else { "D:\UpgradeBackup" }
+    }
+    if (-not $StatusJsonPath) {
+        $StatusJsonPath = if ($dataRoot) { [IO.Path]::Combine($dataRoot, "upgrade_status.json") } else { "D:\upgrade_status.json" }
+    }
+    $backup = Get-LocalPath $BackupRoot "BackupRoot"
+    $status = Get-LocalPath $StatusJsonPath "StatusJsonPath"
+    $staging = if ($RemoteStagingPath) { Get-LocalPath $RemoteStagingPath "RemoteStagingPath" } else { "" }
+    $artifactRoot = Get-LocalPath $artifactRoot "ArtifactRoot"
+    if ([IO.Path]::GetPathRoot($backup).TrimEnd('\') -eq $env:SystemDrive.TrimEnd('\')) {
+        throw "BackupRoot '$backup' must be on a non-system drive. Select an available backup drive; changing paths does not bypass the backup safety requirement."
+    }
+    $directories = @($artifactRoot, $backup)
+    if ($staging) { $directories += $staging }
+    for ($i = 0; $i -lt $directories.Count; $i++) {
+        for ($j = $i + 1; $j -lt $directories.Count; $j++) {
+            if (($directories[$i] + '\').StartsWith($directories[$j] + '\', [StringComparison]::OrdinalIgnoreCase) -or
+                ($directories[$j] + '\').StartsWith($directories[$i] + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                throw "ArtifactRoot, BackupRoot and RemoteStagingPath must be separate, non-overlapping directories: '$($directories[$i])' and '$($directories[$j])'."
+            }
+        }
+    }
+    if ($directories -contains $status -or $StatusJsonPath.EndsWith('\') -or
+        $status.StartsWith([IO.Path]::Combine($artifactRoot, "Scripts") + '\', [StringComparison]::OrdinalIgnoreCase) -or
+        ($staging -and $status.StartsWith($staging + '\', [StringComparison]::OrdinalIgnoreCase))) {
+        throw "StatusJsonPath must name a file outside staging and runtime Scripts directories: '$status'."
+    }
+    if ($CheckDrives) {
+        foreach ($driveRoot in @(@($directories) + @($status) | ForEach-Object { [IO.Path]::GetPathRoot($_) } | Sort-Object -Unique)) {
+            if (-not (Test-Path -LiteralPath $driveRoot -PathType Container -ErrorAction Stop)) {
+                throw "Target drive '$driveRoot' is unavailable. Use -TargetDataRoot, -BackupRoot, -StatusJsonPath or -RemoteStagingPath to select an existing local drive."
+            }
+            $drive = Get-PSDrive -Name $driveRoot.Substring(0, 1) -PSProvider FileSystem -ErrorAction Stop
+            if ($drive.DisplayRoot -like '\\*') { throw "Mapped network drive '$driveRoot' is not supported; SYSTEM tasks require local storage." }
+        }
+    }
+    [pscustomobject]@{
+        TargetDataRoot = $dataRoot
+        ArtifactRoot = $artifactRoot
+        BackupRoot = $backup
+        StatusJsonPath = $status
+        RemoteStagingPath = $staging
+    }
+}
+
+function Initialize-UpgradeOutputDirectory {
+    param([Parameter(Mandatory)][string]$Path)
+    [IO.Directory]::CreateDirectory($Path) | Out-Null
+    $probePath = Join-Path $Path (".osupgrade-access-{0}.tmp" -f [guid]::NewGuid().ToString("N"))
+    try {
+        [IO.File]::WriteAllText($probePath, "OSUpgradeAutomation write verification")
+    } finally {
+        if ([IO.File]::Exists($probePath)) { [IO.File]::Delete($probePath) }
+    }
+}
+
+function Get-UpgradeArtifactRoot {
+    param([string]$ScriptDirectory)
+    $config = if (Test-Path -LiteralPath $script:RegRoot -ErrorAction Stop) {
+        Get-ItemProperty -Path $script:RegRoot -ErrorAction Stop
+    } else { $null }
+    if ($config.ArtifactRoot) {
+        $root = [string]$config.ArtifactRoot
+    } elseif ($ScriptDirectory -and (Split-Path $ScriptDirectory -Leaf) -eq "Scripts") {
+        $root = Split-Path $ScriptDirectory -Parent
+    } else {
+        $root = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) "OSUpgradeAutomation"
+    }
+    if ($root -notmatch '^[A-Za-z]:\\' -or $root -match '[\x00-\x1f"*?<>|%]' -or
+        (Split-Path $root.TrimEnd('\') -Leaf) -notin @("Artifacts", "OSUpgradeAutomation")) {
+        throw "Unsafe or invalid persisted ArtifactRoot '$root'. Refusing to access or clean an unrecognized artifact directory."
+    }
+    return [IO.Path]::GetFullPath($root).TrimEnd('\')
+}
+
+function Get-UpgradeExecutionIdentity {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw "Account '$($identity.Name)' does not have a full administrative token on the target. Check endpoint permissions, local Administrators membership and remote UAC policy; do not disable security policy automatically."
+        }
+        return $identity.Name
+    } finally {
+        $identity.Dispose()
+    }
+}
+
+function Get-UpgradeVMwareToolsState {
+    param([string]$MinimumVersion)
+    $cs = Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 10 -ErrorAction Stop
+    $keyPath = "HKLM:\SOFTWARE\VMware, Inc.\VMware Tools"
+    $isVMware = $cs.Manufacturer -match "VMware"
+    $installed = Test-Path -LiteralPath $keyPath -ErrorAction Stop
+    $version = $null
+    $serviceState = "NotInstalled"
+    if ($installed) {
+        $tools = Get-ItemProperty -LiteralPath $keyPath -ErrorAction Stop
+        if ($tools.InstallPath) {
+            $toolbox = Join-Path $tools.InstallPath "VMwareToolboxCmd.exe"
+            if (Test-Path -LiteralPath $toolbox -ErrorAction Stop) {
+                $raw = & $toolbox -v 2>&1 | Out-String
+                if ($LASTEXITCODE -ne 0) { Write-Log "VMwareToolboxCmd.exe -v returned exit code ${LASTEXITCODE}: $raw" "WARN" }
+                elseif ($raw -match '(\d+\.\d+\.\d+(?:\.\d+)?)') { $version = [version]$Matches[1] }
+            }
+        }
+        if (-not $version -and $tools.Version -match '^(\d+\.\d+\.\d+(?:\.\d+)?)$') { $version = [version]$Matches[1] }
+        $service = Get-Service -Name "VMTools" -ErrorAction SilentlyContinue
+        $serviceState = if ($service) { [string]$service.Status } else { "Missing" }
+    }
+    [pscustomobject]@{
+        IsVMware = [bool]$isVMware
+        Installed = [bool]$installed
+        Version = $(if ($version) { $version.ToString() } else { "Unknown" })
+        ServiceState = $serviceState
+        MeetsMinimum = [bool]($version -and $version -ge [version]$MinimumVersion -and $serviceState -eq "Running")
+        Manufacturer = $cs.Manufacturer
+        Model = $cs.Model
+    }
+}
+
 function ConvertFrom-UpgradePhaseHistory {
     param([object]$History)
     if ($History -is [string]) {
@@ -222,6 +372,10 @@ function Get-UpgradeStatusSnapshot {
         RunId                        = Get-SnapshotValue -Name "RunId"
         Sequence                     = Get-SnapshotValue -Name "Sequence"
         ComputerName                 = $env:COMPUTERNAME
+        TargetDataRoot               = Get-SnapshotValue -Name "TargetDataRoot"
+        ArtifactRoot                 = Get-SnapshotValue -Name "ArtifactRoot"
+        BackupRoot                   = Get-SnapshotValue -Name "BackupRoot"
+        StatusJsonPath               = Get-SnapshotValue -Name "StatusJsonPath"
         Status                       = $status
         IsTerminal                   = ($status -in @("Completed", "CompletedWithWarnings", "Failed"))
         Phase                        = Get-SnapshotValue -Name "Phase"
@@ -271,6 +425,8 @@ function Get-UpgradeStatusSnapshot {
         BackupFolder                 = Get-SnapshotValue -Name "BackupFolder"
         SystemStateBackupPath        = Get-SnapshotValue -Name "SystemStateBackupPath"
         DirtyBitCheckStatus          = Get-SnapshotValue -Name "DirtyBitCheckStatus"
+        VMwareToolsVersion           = Get-SnapshotValue -Name "VMwareToolsVersion"
+        VMwareToolsCheckStatus       = Get-SnapshotValue -Name "VMwareToolsCheckStatus"
         UserProfileInventoryStatus   = Get-SnapshotValue -Name "UserProfileInventoryStatus"
         UserProfileCount             = Get-SnapshotValue -Name "UserProfileCount"
         SpecialProfileCount          = Get-SnapshotValue -Name "SpecialProfileCount"

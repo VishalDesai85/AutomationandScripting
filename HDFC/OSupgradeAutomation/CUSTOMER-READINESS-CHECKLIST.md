@@ -2,7 +2,7 @@
 
 | Document Information | Detail |
 | --- | --- |
-| Date | 30 September 2026 |
+| Date | Updated 17 November 2026 |
 | Audience | Customer infrastructure, security, backup, application, and change teams; implementation engineers |
 | Purpose | Prepare, authorize, execute, and accept the first controlled customer-environment test |
 | Companion guide | [CUSTOMER-OVERVIEW.md](CUSTOMER-OVERVIEW.md) |
@@ -83,6 +83,8 @@ Expected evidence: supported shell, all regression checks pass, and the package 
 - Confirm the account can authenticate to the actual PowerShell endpoint, read system information, copy the companion files, mount local media, manage the automation's registry key, and register elevated SYSTEM scheduled tasks.
 - Confirm backup privileges required by registry/System State operations are available. Merely being able to run a remote command does not prove all these permissions.
 - SYSTEM on Server B must be able to read the local mounted media and persistent scripts, write status/logs, and execute the Setup/monitor/cleanup tasks. User-session mapped drives are not suitable.
+- The target verifies a full administrative token before staging/upgrade. For explicit AD credentials use `DOMAIN\UpgradeAdmin` (or an approved UPN); for a local account use `SERVERB\UpgradeAdmin`, not an ambiguous orchestrator-local account. Explicit credentials use Negotiate consistently; omitted credentials retain integrated current-user authentication.
+- A successful domain/local-account parameter test is not certification of the customer's WinRM, trust, UAC, or NTLM policy. Prefer FQDN/Kerberos in trusted AD and correctly validated HTTPS for local/workgroup access; resolve filtered-token/endpoint authorization failures through the customer security process rather than disabling UAC or adding wildcard TrustedHosts.
 - Default domain authentication should use the customer-approved name and trust configuration. Prefer an FQDN; using an IP address changes authentication/certificate behavior and can prevent Kerberos.
 - Verify DNS resolution and time synchronization on both servers and the identity infrastructure. Avoid inconsistent aliases or SPNs.
 - Workgroup or untrusted-domain access requires a separately agreed authentication configuration and explicit credential test. Prefer correctly validated HTTPS. Do not assume TrustedHosts is always necessary when trusted HTTPS is used; never add `*` as a blanket workaround.
@@ -152,6 +154,8 @@ No general Internet access is required to download the script/ISO during executi
 - Run and review DISM component-store health and SFC results before the upgrade run. Resolve corruption and repeat checks until the result is conclusive. SFC can repair files; this is an authorized maintenance activity, not a read-only inventory command.
 - If a repair or feature installation requests a restart, perform an approved restart and reassess. Do not automatically run repair commands as part of a connectivity test.
 - Review disk/storage errors, servicing failures, unexpected restarts, and relevant event logs. Confirm sufficient free system/recovery partition space for the selected upgrade, not only the script's C: check.
+- Dirty NTFS volumes or an unknown dirty-bit result block by default. `-SkipDirtyBitCheck` is a deliberate approved exception and records WARN/Skipped without performing a volume query or repair; no other health check is bypassed.
+- If VMware Tools are installed, review the warning containing their detected version, service state and configured minimum. A minimum-version pass is not proof of target-OS support; coordinate with the virtualization owner. Missing/unknown/old Tools or a stopped Tools service on VMware still block.
 - Capture the pre-upgrade system/role inventory, IP/DNS/gateway configuration, routes, adapter/team/switch configuration, application/service baseline, activation state, and relevant policy settings. Store this evidence securely off the target for comparison and recovery. Do not include private keys or credentials in ordinary diagnostic logs.
 - Resolve pending servicing, Windows Update, and file rename/delete operations. If the same entries return after restart, investigate the owning installer or agent. Never clear the registry queue to force a pass.
 - Review orphaned-profile findings with the customer. Restore identity connectivity or use approved profile cleanup as appropriate; do not delete user profiles simply because a lookup failed once.
@@ -163,10 +167,19 @@ No general Internet access is required to download the script/ISO during executi
 - Confirm at least the configured 32 GB free-space threshold on C:, plus the actual headroom needed by the image, applications, migration, Windows.old, and logs. There is no universal safe backup-drive capacity figure; size it from actual backup requirements and rehearsal.
 - Use reliable, local target volumes for ISO, backups, and status. A non-system volume in the same VM is not protection against loss of the whole VM or datastore.
 - Pre-position exactly one approved target ISO in the chosen ISO folder, or resolve media selection explicitly before execution. Validate its origin, checksum, readability, matching image, and ability to be mounted.
-- If D: is absent, small, an optical drive, or occupied by another purpose, choose an appropriate local volume and explicitly set `-IsoFolder`, `-BackupRoot`, and `-StatusJsonPath` as necessary. The backup root must not be on the system drive.
+- If D: is absent, small, an optical drive, or occupied by another purpose, use `-TargetDataRoot 'E:\OSUpgrade'` to default persistent artifacts/logs to `E:\OSUpgrade\Artifacts`, backups to `E:\OSUpgrade\Backup`, and status to `E:\OSUpgrade\upgrade_status.json`. Explicit `-BackupRoot`/`-StatusJsonPath` take precedence. Set input media separately, for example `-IsoFolder 'E:\ISO'`.
+- Use `-RemoteStagingPath 'E:\OSUpgrade\Staging'` to relocate the initial copied files; staging is separate from persistent artifacts and is not deleted by the artifact cleanup task. These parameters refer to Server B. `-LocalStatusMirrorPath` refers to Server A.
+- Path overrides require existing local drives and dedicated, non-overlapping staging/artifact/backup directories. The target checks drive availability and output write access before long-running work; confirm SYSTEM permissions as well. Backups must still use a non-system drive; a root override is not permission to store them on C:.
+- Setup hooks, scheduled tasks, status readers and cleanup reuse recorded paths across reboots. Do not change roots during an existing run, mix script versions, or replace target scripts while Setup is active. Windows-owned Panther/CBS/registry files remain in their Windows locations.
 - Confirm free space for the local System State backup and `WindowsImageBackup` structure on the backup volume. No UNC backup or mapped-drive variant is assumed by this baseline.
 - Confirm authorized access to the target staging, persistent Scripts/Logs, status, backup, and automation-registry locations. Ensure unauthorized users cannot modify SYSTEM-executed scripts or read sensitive registry exports.
 - Stage the authentic, approved Microsoft LGPO utility with the target files when portable Local Group Policy backup is required. Obtain it through the customer's approved software process; it is not downloaded automatically.
+
+The exact workflow percentages, individual precheck/backup milestones and
+warning/failure semantics are documented in
+[Percentage-to-task reference](CODE-WALKTHROUGH.md#percentage-to-task-reference).
+Percentages measure work completed, not elapsed time; a high-water percentage
+must always be interpreted with Status, PhaseName, Notes and Observer health.
 
 ## 7. Recovery and Backup Gate
 
