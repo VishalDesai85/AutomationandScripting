@@ -34,7 +34,7 @@ function New-TestMutex {
     return $mutex
 }
 
-foreach ($name in @('ConvertFrom-UpgradePhaseHistory','Write-UpgradeJsonFile')) {
+foreach ($name in @('ConvertFrom-UpgradePhaseHistory','Write-UpgradeJsonFile','Assert-UpgradeWinRMTarget','Test-UpgradeTcpPort','Get-UpgradeWinRMFailureHint')) {
     . (Get-TestFunction $syntaxTrees['OSUpgradeStatus.ps1'] $name)
 }
 
@@ -187,26 +187,41 @@ foreach ($name in @('ConvertFrom-UpgradePhaseHistory','Write-UpgradeJsonFile')) 
     foreach ($name in @('Get-WinRMSessionParams','Test-WinRMTransport','Test-RemoteWinRM','Resolve-WinRMTransport','Get-WinRMTransportLabel')) {
         . (Get-TestFunction $tree $name)
     }
-    $fixture = @{ Last = $null; RemovedSessions = 0; Ports = @(); BlockHttp = $false }
+    $fixture = @{ Last = $null; RemovedSessions = 0; Ports = @(); TcpPorts = @(); BlockHttp = $false; SessionError = ''; IdentifyDenied = $false; TcpState = $true }
+    function Test-UpgradeTcpPort {
+        param($ComputerName, $Port)
+        $fixture.TcpPorts += $Port
+        [pscustomobject]@{
+            Connected = ($fixture.TcpState -and -not ($fixture.BlockHttp -and $Port -eq 5985))
+            ErrorMessage = 'Connection refused'
+        }
+    }
     function Test-WSMan {
         param($ComputerName, $Credential, $Authentication, $Port, [switch]$UseSSL, $ErrorAction)
         $fixture.Last = $PSBoundParameters
         $fixture.Ports += $Port
         if ($Credential -and $Authentication -ne 'Negotiate') { throw 'Explicit credentials require Negotiate in this customer configuration' }
         if ($fixture.BlockHttp -and $Port -eq 5985) { throw 'HTTP blocked' }
+        if ($fixture.IdentifyDenied) { throw 'WSMan Identify is restricted on this endpoint' }
         return 'WSMan response'
     }
     function New-PSSession {
         param($ComputerName, $Credential, $Authentication, $Port, [switch]$UseSSL, $SessionOption, $ErrorAction)
         $fixture.Last = $PSBoundParameters
+        $fixture.Ports += $Port
         if ($Credential -and $Authentication -ne 'Negotiate') { throw 'Explicit credentials require Negotiate in this customer configuration' }
-        return 'test-session'
+        if ($fixture.SessionError) { throw $fixture.SessionError }
+        return [pscustomobject]@{ State = 'Opened' }
     }
-    function New-PSSessionOption { param([switch]$SkipCACheck, [switch]$SkipCNCheck, [switch]$SkipRevocationCheck) return 'SkipChecks' }
+    function New-PSSessionOption {
+        param($OpenTimeout, $OperationTimeout, [switch]$SkipCACheck, [switch]$SkipCNCheck, [switch]$SkipRevocationCheck)
+        if ($SkipCACheck -or $SkipCNCheck -or $SkipRevocationCheck) { return 'SkipChecks' }
+        return 'NormalChecks'
+    }
     function Remove-PSSession { param($Session, $ErrorAction) $fixture.RemovedSessions++ }
     function Start-Job { param($ScriptBlock, [object[]]$ArgumentList) [pscustomobject]@{ Output = (& $ScriptBlock @ArgumentList) } }
     function Wait-Job { param($Job, $Timeout) return $Job }
-    function Receive-Job { param($Job, $ErrorAction) return $Job.Output }
+    function Receive-Job { param($Job, $ErrorVariable, $ErrorAction) return $Job.Output }
     function Stop-Job { param($Job, $ErrorAction) }
     function Remove-Job { param($Job, [switch]$Force, $ErrorAction) }
     function Write-Log { param($Message, $Level) }
@@ -223,8 +238,13 @@ foreach ($name in @('ConvertFrom-UpgradePhaseHistory','Write-UpgradeJsonFile')) 
             $connected = Test-RemoteWinRM -ComputerName $TargetComputer -Cred $Credential
             Assert-Condition $connected "Negotiate-enabled recurring probe failed for $transport, explicit credentials=$withCredential"
             Assert-Condition ($fixture.Last.Credential -eq $Credential -and $fixture.Last.ComputerName -eq $TargetComputer) 'Probe lost target or credentials'
-            Assert-Condition ($fixture.Last.ContainsKey('Authentication') -eq $withCredential) 'Probe must preserve default authentication when no credentials were supplied'
-            if ($withCredential) { Assert-Condition ($fixture.Last.Authentication -eq 'Negotiate') 'Probe did not explicitly select Negotiate' }
+            if ($withCredential) {
+                Assert-Condition ($fixture.Last.Authentication -eq 'Negotiate') 'Probe did not explicitly select Negotiate'
+            } elseif ($transport -ne 'HttpsSkipCert') {
+                Assert-Condition ($fixture.Last.Authentication -eq 'Default') 'Current-user WSMan probe must authenticate rather than identify anonymously'
+            } else {
+                Assert-Condition (-not $fixture.Last.ContainsKey('Authentication')) 'Current-user PSSession probe must retain its normal authentication'
+            }
             Assert-Condition ($fixture.Last.Port -eq $(if ($transport -eq 'Http') { 5985 } else { 5986 })) 'Probe changed the transport port'
             Assert-Condition (($fixture.Last.SessionOption -eq 'SkipChecks') -eq ($transport -eq 'HttpsSkipCert')) 'Probe bypassed certificate validation without the explicit mode'
 
@@ -237,15 +257,45 @@ foreach ($name in @('ConvertFrom-UpgradePhaseHistory','Write-UpgradeJsonFile')) 
         }
     }
     Assert-Condition ($fixture.RemovedSessions -eq 2) 'HTTPS certificate-bypass probes must dispose their temporary sessions'
-    $fixture.BlockHttp = $true; $fixture.Ports = @()
+    $fixture.BlockHttp = $true; $fixture.Ports = @(); $fixture.TcpPorts = @()
     $UseSSL = $false; $SkipCertificateCheck = $false
     $resolved = Resolve-WinRMTransport -ComputerName $TargetComputer -Cred $testCredential
-    Assert-Condition ($resolved -eq 'Https' -and ($fixture.Ports -join ',') -eq '5985,5986' -and $fixture.Last.Authentication -eq 'Negotiate') 'Authenticated HTTP-to-HTTPS fallback regressed'
+    Assert-Condition ($resolved -eq 'Https' -and ($fixture.TcpPorts -join ',') -eq '5985,5986' -and ($fixture.Ports -join ',') -eq '5986' -and $fixture.Last.Authentication -eq 'Negotiate') 'Authenticated HTTP-to-HTTPS fallback regressed'
     $fixture.Ports = @(); $UseSSL = $true
     $resolved = Resolve-WinRMTransport -ComputerName $TargetComputer -Cred $testCredential
     Assert-Condition ($resolved -eq 'Https' -and ($fixture.Ports -join ',') -eq '5986') 'UseSSL must not attempt HTTP'
+    foreach ($account in @('CONTOSO\UpgradeAdmin','TARGET01\UpgradeAdmin')) {
+        $ipCredential = [pscredential]::new($account, (ConvertTo-SecureString 'test-placeholder' -AsPlainText -Force))
+        $fixture.BlockHttp = $false; $fixture.IdentifyDenied = $true; $fixture.Ports = @(); $fixture.TcpPorts = @()
+        $UseSSL = $false
+        $resolved = Resolve-WinRMTransport -ComputerName '192.0.2.10' -Cred $ipCredential
+        Assert-Condition ($resolved -eq 'Http' -and $fixture.Last.Credential -eq $ipCredential -and $fixture.Last.Authentication -eq 'Negotiate') 'Initial IP/local/domain verification must open the actual authenticated session even if WSMan Identify is restricted'
+        Assert-Condition (($fixture.TcpPorts -join ',') -eq '5985' -and ($fixture.Ports -join ',') -eq '5985' -and -not $fixture.Last.UseSSL) 'Successful HTTP/IP/local-account access must never require or attempt HTTPS/5986'
+    }
+    $fixture.IdentifyDenied = $false
+    foreach ($message in @(
+        'The WinRM client cannot process the request. Add the destination to TrustedHosts.',
+        'The server certificate has an invalid name.',
+        'Access is denied.',
+        'The WSMan service could not launch a host process.'
+    )) {
+        $fixture.SessionError = $message
+        $detail = $null
+        $connected = Test-WinRMTransport -ComputerName '192.0.2.10' -Cred $testCredential -Transport Https `
+            -VerifyPowerShellSession -ProbeResult ([ref]$detail)
+        Assert-Condition (-not $connected -and $detail.TcpReachable -eq $true -and $detail.FailureStage -eq 'PowerShellSession' -and $detail.ErrorMessage -eq $message) 'Open-port authentication/certificate/endpoint errors must not be hidden or reported as closed TCP ports'
+    }
+    $fixture.SessionError = ''; $fixture.TcpState = $false
+    $detail = $null
+    Assert-Condition (-not (Test-WinRMTransport -ComputerName '192.0.2.10' -Cred $testCredential -Transport Http -VerifyPowerShellSession -ProbeResult ([ref]$detail))) 'Failed TCP probe must not count as authenticated connectivity'
+    Assert-Condition ($detail.FailureStage -eq 'TCP' -and $detail.TcpReachable -eq $false) 'Failed TCP connection must be distinguished from WinRM authentication'
+    $fixture.TcpState = $true
+    $fixture.SessionError = 'Access is denied.'
+    $UseSSL = $true; $SkipCertificateCheck = $false
+    $resolved = Resolve-WinRMTransport -ComputerName '192.0.2.10' -Cred $testCredential
+    Assert-Condition ($null -eq $resolved -and $script:WinRMConnectionDiagnostics.Count -eq 1 -and $script:WinRMConnectionDiagnostics[0] -like '*TCP open*PowerShellSession*Access is denied*') 'Resolver must retain transport diagnostics and honor HTTPS-only policy after auth failure'
     $script:WinRMTransport = $null
-    'PASS: customer Negotiate requirement, initial/recurring probes, session builder, integrated-auth preservation, and HTTPS fallback (mocked)'
+    'PASS: authenticated IP/local/domain session verification, anonymous-probe correction, per-transport failures and HTTPS fallback (mocked)'
 }
 
 & {
@@ -1943,6 +1993,130 @@ param([string]$CompletionHook)
         Assert-Condition ($null -eq $actualName -and $failure -like '*does not have a full administrative token*') 'A filtered/non-administrative token must receive an explicit authorization failure'
     }
     'PASS: actual local administrative-token gate matches Windows identity metadata (no privilege or policy changes)'
+}
+
+& {
+    . (Get-TestFunction $syntaxTrees['OSUpgradeStatus.ps1'] 'Assert-UpgradeWinRMTarget')
+    $credential = [pscredential]::new('TARGET01\UpgradeAdmin', (ConvertTo-SecureString 'test-placeholder' -AsPlainText -Force))
+    foreach ($target in @('192.0.2.10','2001:db8::10','[2001:db8::10]')) {
+        $message = ''
+        try { Assert-UpgradeWinRMTarget -ComputerName $target } catch { $message = $_.Exception.Message }
+        Assert-Condition ($message -like '*requires explicit -Credential*' -and $message -like '*TrustedHosts*') 'An IP target without credentials must receive its actual prerequisite error, not a closed-port error'
+        Assert-UpgradeWinRMTarget -ComputerName $target -Credential $credential
+    }
+    Assert-UpgradeWinRMTarget -ComputerName 'target01.contoso.test'
+    Assert-UpgradeWinRMTarget -ComputerName 'TARGET01' -Credential $credential
+    $blocked = $false
+    try { Assert-UpgradeWinRMTarget -ComputerName ' ' } catch { $blocked = $true }
+    Assert-Condition $blocked 'Blank connection identities must be rejected before attempting remoting'
+    foreach ($case in @(
+        @{ Stage = 'TCP'; Message = 'Connection refused'; Hint = '*listener/service*' },
+        @{ Stage = 'PowerShellSession'; Message = 'Destination must be in TrustedHosts'; Hint = '*exact target*' },
+        @{ Stage = 'PowerShellSession'; Message = 'The server certificate has an invalid name'; Hint = '*valid for that IP*' },
+        @{ Stage = 'PowerShellSession'; Message = 'Access is denied'; Hint = '*TARGETSERVER\User*' },
+        @{ Stage = 'ProbeTimeout'; Message = 'Timed out before result'; Hint = '*not a verified PowerShell connection*' }
+    )) {
+        $hint = Get-UpgradeWinRMFailureHint -Stage $case.Stage -ErrorMessage $case.Message -ComputerName '192.0.2.10'
+        Assert-Condition ($hint -like $case.Hint) 'WinRM failure guidance must distinguish network, trust, certificate and account authorization cases'
+    }
+    'PASS: literal-IP credential prerequisites and targeted network/trust/certificate/local-account guidance'
+}
+
+& {
+    . (Get-TestFunction $syntaxTrees['OSUpgradeStatus.ps1'] 'Test-UpgradeTcpPort')
+    $fixture = @{ Timeout = $false; Error = $false; ClientClosed = 0; HandleClosed = 0 }
+    function New-Object {
+        param($TypeName)
+        Assert-Condition ($TypeName -eq 'Net.Sockets.TcpClient') 'Unexpected network factory'
+        $handle = [pscustomobject]@{}
+        $handle | Add-Member ScriptMethod WaitOne { param($Milliseconds) return (-not $fixture.Timeout) }
+        $handle | Add-Member ScriptMethod Close { $fixture.HandleClosed++ }
+        $client = [pscustomobject]@{ Pending = [pscustomobject]@{ AsyncWaitHandle = $handle } }
+        $client | Add-Member ScriptMethod BeginConnect { param($ComputerName, $Port, $Callback, $State) return $this.Pending }
+        $client | Add-Member ScriptMethod EndConnect { param($Pending) if ($fixture.Error) { throw 'Connection refused' } }
+        $client | Add-Member ScriptMethod Close { $fixture.ClientClosed++ }
+        return $client
+    }
+    foreach ($case in @('Open','Refused','Timeout')) {
+        $fixture.Timeout = $case -eq 'Timeout'; $fixture.Error = $case -eq 'Refused'
+        $result = Test-UpgradeTcpPort -ComputerName '192.0.2.10' -Port 5985 -TimeoutMilliseconds 50
+        Assert-Condition ($result.Connected -eq ($case -eq 'Open')) 'TCP result misclassified an open/refused/timed-out connection'
+        if ($case -ne 'Open') { Assert-Condition ([bool]$result.ErrorMessage) 'Failed TCP detection must return diagnostic details' }
+    }
+    Assert-Condition ($fixture.ClientClosed -eq 3 -and $fixture.HandleClosed -eq 3) 'TCP diagnostics must close the client and wait handle on success, refusal and timeout'
+    'PASS: bounded TCP diagnostic decisions and resource cleanup (mocked, no network)'
+}
+
+& {
+    . (Get-TestFunction $syntaxTrees['Start-RemoteUpgradeOrchestrator.ps1'] 'Test-WinRMTransport')
+    $script:WinRMProbeScript = { throw 'Remote work must be replaced by the fixture' }
+    $fixture = @{ Raw = $null; TimedOut = $false; Removed = 0 }
+    function Start-Job { param($ScriptBlock, [object[]]$ArgumentList) return [pscustomobject]@{ Output = $fixture.Raw } }
+    function Wait-Job { param($Job, $Timeout) if (-not $fixture.TimedOut) { return $Job } }
+    function Receive-Job { param($Job, $ErrorVariable, $ErrorAction) return $Job.Output }
+    function Stop-Job { param($Job, $ErrorAction) }
+    function Remove-Job { param($Job, [switch]$Force, $ErrorAction) $fixture.Removed++ }
+    foreach ($case in @(
+        @{ Raw = [pscustomobject]@{ Connected = $false; TcpReachable = $true; FailureStage = 'PowerShellSession'; ErrorMessage = 'Access is denied' }; Expected = $false },
+        @{ Raw = @('unexpected output', [pscustomobject]@{ Connected = $false; ErrorMessage = 'Certificate invalid' }); Expected = $false },
+        @{ Raw = $true; Expected = $false },
+        @{ Raw = $null; Expected = $false },
+        @{ Raw = [pscustomobject]@{ Connected = $true; ErrorMessage = $null }; Expected = $true }
+    )) {
+        $fixture.Raw = $case.Raw
+        $detail = $null
+        $result = Test-WinRMTransport -ComputerName '192.0.2.10' -Transport Http -ProbeResult ([ref]$detail)
+        Assert-Condition ($result -eq $case.Expected) 'A structured failed probe or unrelated pipeline object must not be cast to successful connectivity'
+        Assert-Condition ($null -ne $detail) 'Probe outcome must be available to the transport resolver'
+    }
+    $fixture.TimedOut = $true
+    $detail = $null
+    $result = Test-WinRMTransport -ComputerName '192.0.2.10' -Transport Https -TimeoutSec 1 -ProbeResult ([ref]$detail)
+    Assert-Condition (-not $result -and $detail.FailureStage -eq 'ProbeTimeout' -and $null -eq $detail.TcpReachable -and $detail.ErrorMessage -like '*not established*') 'A whole-job deadline must not claim that authentication failed or TCP ports are closed'
+    Assert-Condition ($fixture.Removed -eq 6) 'Every probe job must be cleaned up on all output/deadline paths'
+    'PASS: strict probe-result handling, useful timeout state and job cleanup'
+}
+
+& {
+    $fixture = @{ Calls = 0; Error = ''; Warnings = @() }
+    function Invoke-Command {
+        param($ComputerName, $Credential, $Authentication, $UseSSL, $Port, $SessionOption, $ScriptBlock, $ArgumentList, $ErrorAction)
+        $fixture.Calls++
+        throw $fixture.Error
+    }
+    function Write-Warning { param($Message) $fixture.Warnings += $Message }
+    function New-PSSessionOption { param([switch]$SkipCACheck, [switch]$SkipCNCheck, [switch]$SkipRevocationCheck) 'explicit-cert-exception' }
+    $path = Join-Path $projectRoot 'ServerA-Orchestrator\Test-UpgradeReadiness.ps1'
+    $message = ''
+    try { & $path -TargetComputer '192.0.2.10' | Out-Null } catch { $message = $_.Exception.Message }
+    Assert-Condition ($fixture.Calls -eq 0 -and $message -like '*requires explicit -Credential*') 'Readiness must reject missing IP credentials before making an anonymous/incompatible remote request'
+    $credential = [pscredential]::new('TARGET01\UpgradeAdmin', (ConvertTo-SecureString 'test-placeholder' -AsPlainText -Force))
+    $fixture.Error = 'Destination must be added to TrustedHosts'
+    $message = ''
+    try { & $path -TargetComputer '192.0.2.10' -Credential $credential | Out-Null } catch { $message = $_.Exception.Message }
+    Assert-Condition ($fixture.Calls -eq 1 -and $message -like '*HTTP/5985*Destination must be added to TrustedHosts*' -and $message -like '*-TestConnectionOnly*') 'Readiness must preserve the real trust failure and direct users to safe transport diagnostics'
+    'PASS: IP/readiness errors are explicit, preserve the original cause and never launch Setup'
+}
+
+& {
+    $tree = $syntaxTrees['Start-RemoteUpgradeOrchestrator.ps1']
+    $connectionOnly = $tree.EndBlock.Statements | Where-Object {
+        $_ -is [System.Management.Automation.Language.IfStatementAst] -and
+            $_.Clauses[0].Item1.Extent.Text -eq '$TestConnectionOnly'
+    } | Select-Object -First 1
+    Assert-Condition ($null -ne $connectionOnly) 'Safe connection-only diagnostic mode is missing'
+    $fixture = @{ Continued = $false; Message = '' }
+    function Write-Log { param($Message, $Level) $fixture.Message = $Message }
+    $TestConnectionOnly = $true
+    & ([scriptblock]::Create($connectionOnly.Extent.Text + [Environment]::NewLine + '$fixture.Continued = $true'))
+    Assert-Condition (-not $fixture.Continued -and $fixture.Message -like '*Setup was not launched*') 'Connection-only success must return before target staging/prechecks/Setup'
+    $staging = $tree.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and
+            $node.GetCommandName() -eq 'Copy-Item' -and $node.Extent.Text.Contains('-ToSession')
+    }, $true)
+    Assert-Condition ($connectionOnly.Extent.EndOffset -lt $staging.Extent.StartOffset) 'Connection-only return must precede all target file staging'
+    'PASS: connection-only mode returns before target-changing actions'
 }
 
 "PASS: all $($syntaxTrees.Count) PowerShell files parse; no upgrades, network calls or registry writes performed"

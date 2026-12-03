@@ -245,12 +245,18 @@ File: `ServerA-Orchestrator/Start-RemoteUpgradeOrchestrator.ps1`
 
 ### 3.1 Parameter binding and error policy
 
-`TargetComputer` is mandatory. `Credential` is optional, so an omitted value
-means integrated authentication using the account running the orchestrator.
+`TargetComputer` is mandatory. `Credential` is optional for hostname targets,
+where an omitted value means integrated authentication using the account
+running the orchestrator. Literal-IP targets require explicit credentials,
+even when connecting as the current user; both the orchestrator and readiness
+command reject a missing credential before attempting remoting.
 When `-Credential` is supplied, WinRM explicitly uses `-Authentication Negotiate`,
 matching the customer-tested reference script. No additional orchestrator
 switch is needed. Calls without explicit credentials retain their existing
 authentication defaults.
+For local accounts, qualify the username with Server B's actual computer name
+(`SERVERB\UpgradeAdmin`), not Server A or the IP address. Credentials are not
+rewritten, inferred, logged as passwords, or automatically delegated.
 
 The following values are passed to the target script:
 
@@ -312,27 +318,38 @@ unreachable and marks it `RecoveredFromDisk` until a fresh read arrives.
 
 ### 3.3 WinRM transport resolution
 
-`$script:WinRMProbeScript` is a script block designed to run in a background
-job. It supports three explicit transports:
+`$script:WinRMProbeScript` runs in a bounded job and supports HTTP/5985,
+validated HTTPS/5986, and the explicitly requested certificate-exception
+HTTPS mode. Initial transport selection checks TCP first and then opens and
+disposes a real authenticated `New-PSSession` using the intended target and
+credentials. An open socket or a successful WSMan identification response is
+not enough to authorize target staging.
 
-1. `Http`: `Test-WSMan` on port 5985.
-2. `Https`: `Test-WSMan -UseSSL` on port 5986 with normal certificate checks.
-3. `HttpsSkipCert`: opens and immediately removes a real PSSession using
-   `SkipCACheck`, `SkipCNCheck`, and `SkipRevocationCheck`.
+Ordinary monitoring retains the lighter `Test-WSMan` probe for normal HTTP/
+HTTPS. With no supplied credentials it explicitly uses `Authentication Default`:
+omitting this parameter sends Test-WSMan anonymously, which is not the same
+as the real session's current-user authentication. Explicit credentials use
+Negotiate. Certificate-exception HTTPS still needs a real session because
+Test-WSMan cannot accept certificate-skipping session options.
 
-The third form uses `New-PSSession` because `Test-WSMan` cannot accept a
-session option that bypasses certificate checks.
-
-`Test-WinRMTransport` starts that script block as a job, waits up to 15 seconds,
-returns its Boolean result, and always stops/removes the job in `finally`. This
-is a timeout wrapper around commands that otherwise have no short per-call
-timeout.
+`Test-WinRMTransport` returns a Boolean for existing monitoring callers and
+optionally returns structured diagnostics through `ProbeResult`. The result
+includes the TCP outcome, failure stage, original error and error ID. The
+wrapper interprets `Connected`, not the truthiness of a returned object.
+Initial checks allow 30 seconds per permitted transport, including job startup;
+recurring probes use their existing shorter budget. Sessions, sockets, wait
+handles and jobs are cleaned up. A job timeout means an unknown outcome, not
+proof that both ports are blocked.
 
 `Resolve-WinRMTransport` constructs its trial order. Unless `-UseSSL` was
 specified, HTTP is tried first. Validated HTTPS follows. Certificate-bypassed
 HTTPS is only added when the operator explicitly supplied
 `-SkipCertificateCheck`. The selected transport is stored once in
 `$script:WinRMTransport`.
+Failures are printed/logged per transport. TCP refusal/timeout is distinct from
+trust/authentication, certificate identity, or PowerShell endpoint failures.
+The old broad catch that discarded every cause and reported only "neither
+port answered" is removed.
 
 `Get-WinRMSessionParams` converts that selection into one splatted hashtable.
 Every later PSSession and Invoke-Command uses the same transport and optional
@@ -348,6 +365,36 @@ and Windows policy. It does not enable WinRM, open firewalls, bypass HTTPS
 certificate checks, or edit TrustedHosts. IP-address/workgroup targets still
 need an approved HTTPS or narrowly scoped TrustedHosts configuration and
 permission to use the negotiated authentication mechanism.
+For HTTPS to a literal IP, the certificate must be valid for that IP; a trusted
+hostname certificate does not automatically validate an IP connection. Use
+the matching FQDN when appropriate. For an approved HTTP configuration,
+TrustedHosts is a client-side setting on Server A and must cover the exact
+connection identity. The code never adds wildcard/exact trust entries, enables
+Basic/unencrypted authentication, changes NTLM policy, or disables remote UAC.
+Local accounts still need a nonempty password and sufficient endpoint/target
+authorization.
+
+#### Connection-only check (does not start an upgrade)
+
+From the complete matching package on Server A:
+
+```powershell
+$cred = Get-Credential 'SERVERB\UpgradeAdmin'  # Actual target computer name
+.\ServerA-Orchestrator\Start-RemoteUpgradeOrchestrator.ps1 `
+    -TargetComputer '192.0.2.10' -Credential $cred -TestConnectionOnly
+```
+
+Add `-UseSSL` when approved HTTPS is configured and the certificate matches
+the supplied connection identity. The check uses the normal permitted
+transport order and returns after authenticated session verification, before
+staging, upgrade prechecks, backup, Setup, or status-mirror publication.
+It writes the local orchestrator log. Success verifies only PowerShell access,
+not the full administrative/upgrade readiness checks that follow in a normal
+run. The standalone readiness command also preserves original errors with
+targeted trust/certificate/account guidance.
+
+Official references: [IP/workgroup remoting requirements](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_remote_troubleshooting?view=powershell-5.1#how-to-use-an-ip-address-in-a-remote-command)
+and [Test-WSMan authentication behavior](https://learn.microsoft.com/en-us/powershell/module/microsoft.wsman.management/test-wsman?view=powershell-5.1#-authentication).
 
 ### 3.4 Local-file and reachability preflight
 

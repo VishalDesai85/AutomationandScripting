@@ -2,7 +2,7 @@
 
 | Document Information | Detail |
 | --- | --- |
-| Date | Updated 17 November 2026 |
+| Date | Updated 3 December 2026 |
 | Audience | Customer infrastructure, security, backup, application, and change teams; implementation engineers |
 | Purpose | Prepare, authorize, execute, and accept the first controlled customer-environment test |
 | Companion guide | [CUSTOMER-OVERVIEW.md](CUSTOMER-OVERVIEW.md) |
@@ -21,7 +21,7 @@ Recommended sequence:
 
 A clone must be isolated or managed using the customer's supported cloning procedure so that duplicate computer identities, IP addresses, agents, or applications do not interfere with production. A newly installed test VM without the same applications and policies is not a representative rehearsal.
 
-**Do not use the main orchestrator as a connectivity test.** Once its checks and backup stage finish, it can start Windows Setup without another approval prompt. There is no full assessment-only, dry-run, pause-before-Setup, or guaranteed monitoring-only switch in the current release. The separate readiness script checks reboot blockers only.
+**Do not run the main orchestrator as a connectivity test without `-TestConnectionOnly`.** That explicit mode checks TCP and authenticated PowerShell access, then returns before target file staging, upgrade prechecks, backup or Setup. Without that switch, the normal orchestrator can launch Setup after its checks and backup without another approval prompt. This is not a full assessment-only, dry-run, pause-before-Setup, or guaranteed monitoring-only switch. The separate readiness script checks reboot blockers only.
 
 ## 2. Required Customer Information
 
@@ -88,6 +88,8 @@ Expected evidence: supported shell, all regression checks pass, and the package 
 - Default domain authentication should use the customer-approved name and trust configuration. Prefer an FQDN; using an IP address changes authentication/certificate behavior and can prevent Kerberos.
 - Verify DNS resolution and time synchronization on both servers and the identity infrastructure. Avoid inconsistent aliases or SPNs.
 - Workgroup or untrusted-domain access requires a separately agreed authentication configuration and explicit credential test. Prefer correctly validated HTTPS. Do not assume TrustedHosts is always necessary when trusted HTTPS is used; never add `*` as a blanket workaround.
+- An IP-address target requires `-Credential` even for the current user. For a local account, use the actual target computer name in `SERVERB\UpgradeAdmin`; the IP address and Server A's machine name are not substitutes for that account authority. Negotiate does not create HTTP trust or override disabled NTLM.
+- For HTTPS with an IP target, verify that the listener certificate is trusted and valid for that IP; otherwise use the matching FQDN or correct the certificate. For customer-approved HTTP/NTLM, Server A's TrustedHosts must cover the exact connection identity. The automation does not edit these trust settings or local-account/UAC policy.
 - Do not enable Basic authentication, AllowUnencrypted, CredSSP, unrestricted delegation, or broad UAC bypasses merely to make this workflow run. The design uses local target media/backup paths and does not require a second-hop file share.
 
 ### WinRM Configuration
@@ -202,6 +204,22 @@ If customer policy requires all warnings/backup failures to stop Setup, or a hum
 These steps are performed by the customer operator on Server A, not on the developer's workstation. They do not run the target upgrade script. Use the same account, FQDN, transport, package, and policies planned for the actual test.
 
 ### 8.1 Name, Listener, and Two Independent Sessions
+
+The package now provides a safe first connection check that reports TCP
+versus authentication/certificate/endpoint errors using the real intended
+PowerShell session:
+
+```powershell
+$cred = Get-Credential 'SERVERB\UpgradeAdmin'
+.\ServerA-Orchestrator\Start-RemoteUpgradeOrchestrator.ps1 `
+    -TargetComputer '192.0.2.10' -Credential $cred -TestConnectionOnly
+```
+
+Replace the example IP and target computer name. Add `-UseSSL` for a configured,
+trusted matching HTTPS listener. If both attempts fail, retain their original
+error details; "TCP open, PowerShellSession failed" is not a blocked-port
+diagnosis. Do not keep changing ports or bypass checks when the underlying
+error is trust, certificate identity, account authorization or policy.
 
 This example assumes approved HTTPS is already configured. Replace the target FQDN. If a different account is required, obtain its credential interactively and add it to the connection hashtable before the probes. Do not send secrets through chat.
 

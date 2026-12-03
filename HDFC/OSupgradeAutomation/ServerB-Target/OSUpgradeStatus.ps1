@@ -35,6 +35,52 @@ function Get-UpgradeRegistryValue {
     return $Default
 }
 
+function Assert-UpgradeWinRMTarget {
+    param([string]$ComputerName, [System.Management.Automation.PSCredential]$Credential)
+    if ([string]::IsNullOrWhiteSpace($ComputerName)) { throw "TargetComputer must not be empty." }
+    $ip = $null
+    if ([Net.IPAddress]::TryParse($ComputerName.Trim([char[]]'[]'), [ref]$ip) -and -not $Credential) {
+        throw "IP-address target '$ComputerName' requires explicit -Credential, even for the current user. For a local account, use the TARGET'S actual computer name in the username (TARGETSERVER\User), not the IP or Server A's name. IP/NTLM also requires trusted HTTPS, or a customer-approved exact target entry in Server A's TrustedHosts. Negotiate alone does not configure this trust."
+    }
+}
+
+function Test-UpgradeTcpPort {
+    param([string]$ComputerName, [int]$Port, [int]$TimeoutMilliseconds = 3000)
+    $client = New-Object Net.Sockets.TcpClient
+    $waitHandle = $null
+    try {
+        $pending = $client.BeginConnect($ComputerName.Trim([char[]]'[]'), $Port, $null, $null)
+        $waitHandle = $pending.AsyncWaitHandle
+        if (-not $waitHandle.WaitOne($TimeoutMilliseconds)) {
+            return [pscustomobject]@{ Connected = $false; ErrorMessage = "TCP connection to ${ComputerName}:$Port timed out after ${TimeoutMilliseconds}ms." }
+        }
+        $client.EndConnect($pending)
+        return [pscustomobject]@{ Connected = $true; ErrorMessage = $null }
+    } catch {
+        return [pscustomobject]@{ Connected = $false; ErrorMessage = $_.Exception.GetBaseException().Message }
+    } finally {
+        $client.Close()
+        if ($waitHandle) { $waitHandle.Close() }
+    }
+}
+
+function Get-UpgradeWinRMFailureHint {
+    param([string]$Stage, [string]$ErrorMessage, [string]$ComputerName)
+    if ($Stage -eq "TCP") {
+        return "Check the target address, routing, WinRM listener/service and scoped firewall rules. A failed TCP connection does not identify a credential problem."
+    }
+    if ($ErrorMessage -match '(?i)certificate|0x80072f8f|0x80090325|SSL.*(invalid|trust|name)') {
+        return "Use a trusted HTTPS listener certificate matching the exact connection identity. When connecting by IP, the certificate must be valid for that IP; a hostname-only certificate is not an IP certificate. Prefer its matching FQDN. Certificate checks are not bypassed automatically."
+    }
+    if ($ErrorMessage -match '(?i)TrustedHosts|Kerberos|0x8009030e|authentication scheme is different') {
+        return "IP/workgroup Negotiate uses the available Windows authentication policy, typically NTLM: supply explicit credentials and trusted HTTPS, or have the customer approve the exact target in Server A's TrustedHosts for HTTP. Do not use wildcard trust or assume Negotiate bypasses NTLM restrictions."
+    }
+    if ($ErrorMessage -match '(?i)access.*denied|logon failure|user.?name.*password|0x8007052e|0x8009030c') {
+        return "Verify credentials in TARGETSERVER\User format for a target-local account, the account password/state, endpoint authorization and a full administrative token. Remote UAC or NTLM policy can deny local accounts even when TCP is open. No account or security policy is changed automatically."
+    }
+    return "An open TCP port is not a verified PowerShell connection. Check the original WinRM error, approved HTTP trust/HTTPS certificate settings, authentication policy and PowerShell endpoint availability on '$ComputerName'."
+}
+
 function Resolve-UpgradeTargetPaths {
     param(
         [string]$TargetDataRoot = "",

@@ -8,7 +8,8 @@
 .PARAMETER Credential
     Optional target credentials. When supplied, WinRM explicitly uses Negotiate
     authentication, matching the orchestrator. Without credentials, existing
-    current-user authentication behavior is retained.
+    current-user authentication behavior is retained for hostnames. IP targets
+    require explicit credentials; qualify local accounts as TARGETSERVER\User.
 .PARAMETER SkipPendingFileRenameCheck
     Bypass only the pending-file-rename gate while retaining the detected
     operations in the report. CBS and Windows Update reboot gates still block.
@@ -24,6 +25,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\ServerB-Target\OSUpgradeStatus.ps1')
+Assert-UpgradeWinRMTarget -ComputerName $TargetComputer -Credential $Credential
 $invokeParams = @{ ComputerName = $TargetComputer; ErrorAction = 'Stop' }
 if ($Credential) {
     $invokeParams['Credential'] = $Credential
@@ -36,7 +38,8 @@ if ($UseSSL -or $SkipCertificateCheck) {
 if ($SkipCertificateCheck) {
     $invokeParams['SessionOption'] = New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck
 }
-$result = Invoke-Command @invokeParams -ScriptBlock {
+try {
+    $result = Invoke-Command @invokeParams -ScriptBlock {
     param($PendingCheckDefinition, [bool]$SkipPendingRenames)
     $pending = & ([scriptblock]::Create($PendingCheckDefinition)) -SkipPendingFileRenameCheck:$SkipPendingRenames
     $system = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
@@ -56,6 +59,11 @@ $result = Invoke-Command @invokeParams -ScriptBlock {
         BlockingReasons = @($pending.BlockingReasons)
     }
 } -ArgumentList ${function:Get-UpgradePendingRebootState}.ToString(), ([bool]$SkipPendingFileRenameCheck)
+} catch {
+    $transport = if ($invokeParams.UseSSL) { "HTTPS/5986" } else { "HTTP/5985" }
+    $hint = Get-UpgradeWinRMFailureHint -Stage "PowerShellSession" -ErrorMessage $_.Exception.Message -ComputerName $TargetComputer
+    throw "Read-only readiness could not complete over $transport to '$TargetComputer': $($_.Exception.Message) $hint For TCP and transport-specific diagnostics without launching Setup, use the orchestrator's -TestConnectionOnly mode with the same target/credentials."
+}
 
 $result | Format-List ComputerName, OS, Build, LastBootUpTime, RebootPending, UpgradeBlocked, CBSRebootPending, WindowsUpdateRebootRequired, PendingFileRenameCheckSkipped | Out-Host
 if ($result.Operations.Count -gt 0) {

@@ -1,6 +1,6 @@
 # OS Upgrade Automation — Project Context & Session Notes
 
-_Last updated: 2026-11-17 (configurable target storage, installed VMware version warning, explicit dirty-bit bypass, failure/authentication validation, and exact progress reference)._
+_Last updated: 2026-12-03 (IP/local-account remoting prerequisites, authenticated session verification, per-transport diagnostics, and connection-only test mode)._
 
 > **How to use this file**: In a new chat session, tell me to "read
 > `PROJECT-NOTES.md` in OSUpgradeAutomation1 and continue" - that gives me
@@ -13,7 +13,61 @@ _Last updated: 2026-11-17 (configurable target storage, installed VMware version
 > ask me to refresh it.
 
 ## What this solution does
-### Latest Changes: Target Storage, Readiness, And Failure Visibility
+### Latest Changes: IP/Local-Account WinRM Diagnosis
+
+- The reported "neither port works" condition cannot be assigned a customer
+  root cause without the original transport error. Found a real script
+  diagnostic defect: probe exceptions were discarded as `false`, hiding
+  HTTP trust, certificate and account/endpoint failures behind a reachability
+  error. A socket being open is not authenticated PowerShell access.
+- Initial transport selection now checks TCP and opens/disposes a real
+  `New-PSSession` using the intended identity, Negotiate when credentials are
+  supplied, and the selected TLS policy. It no longer gates initial access on
+  a WSMan identification request that can differ from actual endpoint access.
+  The permitted HTTP/HTTPS fallback order is preserved; certificate exceptions
+  remain explicit, never automatic.
+- Recurring normal HTTP/HTTPS probes remain lightweight. Current-user
+  Test-WSMan explicitly sets `Authentication Default` instead of unintentionally
+  identifying anonymously; explicit credentials still use Negotiate.
+  Structured diagnostics preserve TCP outcome, failure stage, original error
+  and error ID. Boolean callers inspect Connected, not object truthiness.
+  Initial per-transport budget is 30 seconds including job startup; unknown
+  whole-job timeouts are not described as closed TCP ports.
+- IP-address targets now require explicit `-Credential` on both the
+  orchestrator and read-only readiness command, with early guidance. Local
+  usernames should be qualified by the target's actual computer name
+  (`SERVERB\User`), not the IP or orchestrator's name. Trusted HTTPS or an
+  approved exact HTTP TrustedHosts configuration is still required under
+  Windows' IP/workgroup authentication policy. An HTTPS certificate for a
+  hostname is not automatically valid for an IP. No trust, firewall, UAC,
+  NTLM/Basic authentication or credential-delegation policy is modified.
+- Added `-TestConnectionOnly`: normal initial TCP/session verification followed
+  by return before target staging/prechecks/backup/Setup and before status-mirror
+  publication. Local logging remains. This verifies connection access only,
+  not full readiness/admin-token validation. The readiness command preserves
+  the original error with relevant guidance instead of a generic port failure.
+- Added focused offline regression cases for IP credential prerequisites,
+  actual-session-vs-Identify behavior, network/trust/certificate/authorization
+  outcomes, fallback, resource cleanup, timeout/object handling and safe
+  connection-only return. The full Windows PowerShell regression suite and
+  all seven script parsing checks passed after sandbox access was enabled;
+  HTTP success explicitly checks that HTTPS/5986 is never attempted.
+  The earlier sandbox restriction was resolved, not bypassed. These are
+  offline tests, not certification of live customer WinRM policy/connectivity.
+
+Safe diagnostic example (complete matching package, replace target details):
+
+```powershell
+$cred = Get-Credential 'SERVERB\UpgradeAdmin'
+.\ServerA-Orchestrator\Start-RemoteUpgradeOrchestrator.ps1 `
+    -TargetComputer '192.0.2.10' -Credential $cred -TestConnectionOnly
+```
+
+Add `-UseSSL` only for an available approved HTTPS listener whose certificate
+matches the supplied identity. The result cannot guarantee customer trust,
+network, authorization or subsequent upgrade behavior.
+
+### Previous Changes: Target Storage, Readiness, And Failure Visibility
 
 - `-RemoteStagingPath` already supported custom staging and remains available;
   it accepts a separate local folder, including paths with spaces. Added

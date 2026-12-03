@@ -54,7 +54,15 @@
     when Server A's current user isn't a local admin on Server B). When
     supplied, all WinRM probes and PowerShell remoting calls explicitly use
     Negotiate authentication. Without it, existing current-user authentication
-    behavior is retained.
+    behavior is retained for hostnames. IP-address targets require explicit
+    credentials, including when using the current user's account. Qualify
+    local users with the TARGET'S computer name, for example SERVERB\Admin.
+
+.PARAMETER TestConnectionOnly
+    Resolve the WinRM transport and verify that an authenticated PowerShell
+    session opens, then stop without staging files, running target prechecks,
+    taking backups, or launching Setup. Failures report TCP versus
+    authentication/certificate/endpoint errors. Does not change security policy.
 
 .PARAMETER UseSSL
     Skip the HTTP (5985) probe entirely and connect to WinRM over HTTPS
@@ -63,7 +71,9 @@
     5986 before giving up - so a target whose only open WinRM port is 5986
     works with no extra parameters. Use this switch when 5985 is known to
     be blocked and you don't want to wait through its probe timeout, or to
-    enforce encrypted transport as a policy.
+    enforce HTTPS transport as a policy. Omit it for an HTTP-only target:
+    successful authenticated HTTP/5985 returns immediately without testing
+    or requiring HTTPS/5986, including IP-address/local-account connections.
 
 .PARAMETER SkipCertificateCheck
     Only relevant for HTTPS/5986. By default the HTTPS probe performs FULL
@@ -181,6 +191,7 @@ param(
     # switch) = try HTTP 5985, then automatically fall back to HTTPS 5986.
     [switch]$UseSSL,
     [switch]$SkipCertificateCheck,
+    [switch]$TestConnectionOnly,
 
     [string]$SourceFilesPath   = "",
     [string]$RemoteStagingPath = "C:\Temp\OSUpgradeStaging",
@@ -414,6 +425,7 @@ Write-Log "===================================================================="
 # Must be defined BEFORE Section 2 uses it - PowerShell does not hoist
 # function definitions.
 $script:WinRMTransport = $null
+$script:WinRMConnectionDiagnostics = @()
 
 # Shared by both the up-front resolver and the monitoring loop's recurring
 # liveness probe, so the two can never drift apart.
@@ -421,48 +433,56 @@ $script:WinRMProbeScript = {
     param(
         [string]$cn,
         [System.Management.Automation.PSCredential]$cred,
-        [string]$transport
+        [string]$transport,
+        [bool]$verifySession,
+        [string]$tcpProbeDefinition
     )
+    $port = if ($transport -eq "Http") { 5985 } else { 5986 }
+    $probe = [ordered]@{
+        Connected = $false; Transport = $transport; Port = $port
+        TcpReachable = $null; FailureStage = "Probe"; ErrorMessage = $null; ErrorId = $null
+    }
+    $session = $null
     try {
-        switch ($transport) {
-            "Http" {
-                $p = @{ ComputerName = $cn; Port = 5985; ErrorAction = "Stop" }
-                if ($cred) {
-                    $p["Credential"] = $cred
-                    $p["Authentication"] = "Negotiate"
-                }
-                Test-WSMan @p | Out-Null
-            }
-            "Https" {
-                $p = @{ ComputerName = $cn; UseSSL = $true; Port = 5986; ErrorAction = "Stop" }
-                if ($cred) {
-                    $p["Credential"] = $cred
-                    $p["Authentication"] = "Negotiate"
-                }
-                Test-WSMan @p | Out-Null
-            }
-            "HttpsSkipCert" {
-                # Test-WSMan has no -SessionOption parameter at all, so it can
-                # never bypass certificate validation - opening (and instantly
-                # disposing) a real session is the only way to probe 5986 when
-                # the listener uses a self-signed/name-mismatched certificate.
-                $p = @{
-                    ComputerName  = $cn
-                    UseSSL        = $true
-                    Port          = 5986
-                    SessionOption = (New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck)
-                    ErrorAction   = "Stop"
-                }
-                if ($cred) {
-                    $p["Credential"] = $cred
-                    $p["Authentication"] = "Negotiate"
-                }
-                $s = New-PSSession @p
-                Remove-PSSession -Session $s -ErrorAction SilentlyContinue
+        if ($verifySession) {
+            $probe.FailureStage = "TCP"
+            $tcp = & ([scriptblock]::Create($tcpProbeDefinition)) -ComputerName $cn -Port $port
+            $probe.TcpReachable = $tcp.Connected
+            if (-not $tcp.Connected) {
+                $probe.ErrorMessage = $tcp.ErrorMessage
+                return [pscustomobject]$probe
             }
         }
-        $true
-    } catch { $false }
+        $p = @{ ComputerName = $cn; Port = $port; ErrorAction = "Stop" }
+        if ($cred) { $p["Credential"] = $cred; $p["Authentication"] = "Negotiate" }
+        if ($transport -ne "Http") { $p["UseSSL"] = $true }
+        if ($verifySession -or $transport -eq "HttpsSkipCert") {
+            $probe.FailureStage = "PowerShellSession"
+            $optionArgs = @{ OpenTimeout = 10000; OperationTimeout = 10000 }
+            if ($transport -eq "HttpsSkipCert") {
+                $optionArgs["SkipCACheck"] = $true
+                $optionArgs["SkipCNCheck"] = $true
+                $optionArgs["SkipRevocationCheck"] = $true
+            }
+            $p["SessionOption"] = New-PSSessionOption @optionArgs
+            $session = New-PSSession @p
+            if (-not $session -or $session.State -ne "Opened") { throw "WinRM did not return an opened PowerShell session." }
+        } else {
+            $probe.FailureStage = "WSMan"
+            # Test-WSMan without Authentication is anonymous, unlike the real
+            # remoting session's current-user authentication.
+            if (-not $cred) { $p["Authentication"] = "Default" }
+            Test-WSMan @p | Out-Null
+        }
+        $probe.Connected = $true
+        $probe.FailureStage = $null
+    } catch {
+        $probe.ErrorMessage = $_.Exception.Message
+        $probe.ErrorId = $_.FullyQualifiedErrorId
+    } finally {
+        if ($session) { Remove-PSSession -Session $session -ErrorAction SilentlyContinue }
+    }
+    [pscustomobject]$probe
 }
 
 function Test-WinRMTransport {
@@ -477,18 +497,39 @@ function Test-WinRMTransport {
         [string]$ComputerName,
         [System.Management.Automation.PSCredential]$Cred,
         [ValidateSet("Http","Https","HttpsSkipCert")][string]$Transport,
-        [int]$TimeoutSec = 15
+        [int]$TimeoutSec = 15,
+        [switch]$VerifyPowerShellSession,
+        [ref]$ProbeResult
     )
-    $job = Start-Job -ScriptBlock $script:WinRMProbeScript -ArgumentList $ComputerName, $Cred, $Transport
-    try {
-        if (Wait-Job -Job $job -Timeout $TimeoutSec) {
-            return [bool](Receive-Job -Job $job -ErrorAction SilentlyContinue)
-        }
-        return $false
-    } finally {
-        Stop-Job -Job $job -ErrorAction SilentlyContinue | Out-Null
-        Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+    $probe = [pscustomobject]@{
+        Connected = $false; Transport = $Transport; Port = $(if ($Transport -eq "Http") { 5985 } else { 5986 })
+        TcpReachable = $null; FailureStage = "Probe"; ErrorMessage = "WinRM probe did not return a result."; ErrorId = $null
     }
+    $job = $null
+    try {
+        $job = Start-Job -ScriptBlock $script:WinRMProbeScript -ArgumentList $ComputerName, $Cred, $Transport, `
+            ([bool]$VerifyPowerShellSession), ${function:Test-UpgradeTcpPort}.ToString()
+        if (Wait-Job -Job $job -Timeout $TimeoutSec) {
+            $jobErrors = $null
+            $raw = @(Receive-Job -Job $job -ErrorVariable jobErrors -ErrorAction SilentlyContinue)
+            $reported = $raw | Where-Object { $_ -and $_.PSObject.Properties['Connected'] } | Select-Object -Last 1
+            if ($reported) { $probe = $reported }
+            elseif ($jobErrors) { $probe.ErrorMessage = $jobErrors[0].ToString() }
+        } else {
+            $probe.FailureStage = "ProbeTimeout"
+            $probe.ErrorMessage = "WinRM probe exceeded ${TimeoutSec}s including job startup. TCP/authentication outcome is not established by this timeout."
+        }
+    } catch {
+        $probe.ErrorMessage = $_.Exception.Message
+        $probe.ErrorId = $_.FullyQualifiedErrorId
+    } finally {
+        if ($job) {
+            Stop-Job -Job $job -ErrorAction SilentlyContinue | Out-Null
+            Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ($ProbeResult) { $ProbeResult.Value = $probe }
+    return ($probe.Connected -eq $true)
 }
 
 function Get-WinRMTransportLabel {
@@ -511,17 +552,26 @@ function Resolve-WinRMTransport {
     #>
     param([string]$ComputerName, [System.Management.Automation.PSCredential]$Cred)
 
+    Assert-UpgradeWinRMTarget -ComputerName $ComputerName -Credential $Cred
+    $script:WinRMConnectionDiagnostics = @()
     $order = @()
     if (-not $UseSSL) { $order += "Http" }
     $order += "Https"
     if ($SkipCertificateCheck) { $order += "HttpsSkipCert" }
 
     foreach ($t in $order) {
-        Write-Log "Probing WinRM over $(Get-WinRMTransportLabel $t) on $ComputerName..."
-        if (Test-WinRMTransport -ComputerName $ComputerName -Cred $Cred -Transport $t) {
+        Write-Log "Checking TCP and authenticated PowerShell access over $(Get-WinRMTransportLabel $t) on $ComputerName..."
+        $probe = $null
+        if (Test-WinRMTransport -ComputerName $ComputerName -Cred $Cred -Transport $t `
+            -VerifyPowerShellSession -TimeoutSec 30 -ProbeResult ([ref]$probe)) {
             return $t
         }
-        Write-Log "WinRM did not answer over $(Get-WinRMTransportLabel $t) on $ComputerName." "WARN"
+        $tcpText = if ($probe.TcpReachable -eq $true) { "TCP open" }
+            elseif ($probe.TcpReachable -eq $false) { "TCP not established" } else { "TCP outcome unknown" }
+        $detail = "$(Get-WinRMTransportLabel $t): $tcpText; stage=$($probe.FailureStage); errorId=$($probe.ErrorId); $($probe.ErrorMessage)"
+        $script:WinRMConnectionDiagnostics += $detail
+        Write-Log $detail "WARN"
+        Write-Log (Get-UpgradeWinRMFailureHint -Stage $probe.FailureStage -ErrorMessage $probe.ErrorMessage -ComputerName $ComputerName) "WARN"
     }
     return $null
 }
@@ -587,14 +637,12 @@ foreach ($f in $requiredFiles) {
 }
 Write-Log "All 6 target-side files found in $SourceFilesPath."
 . (Join-Path $SourceFilesPath "OSUpgradeStatus.ps1")
-foreach ($helperName in @("Write-UpgradeJsonFile", "ConvertFrom-UpgradePhaseHistory", "Resolve-UpgradeTargetPaths", "Get-UpgradeExecutionIdentity")) {
+foreach ($helperName in @("Write-UpgradeJsonFile", "ConvertFrom-UpgradePhaseHistory", "Resolve-UpgradeTargetPaths", "Get-UpgradeExecutionIdentity", "Assert-UpgradeWinRMTarget", "Test-UpgradeTcpPort", "Get-UpgradeWinRMFailureHint")) {
     if (-not (Get-Command -Name $helperName -CommandType Function -ErrorAction SilentlyContinue)) {
         throw "Companion helper is missing '$helperName'. Deploy the complete matching script set, not only the orchestrator."
     }
 }
-Import-LocalStatusMirrorCache
-Write-LocalStatusMirror
-Write-Log "Server A status mirror: $script:LocalStatusMirrorPath"
+Assert-UpgradeWinRMTarget -ComputerName $TargetComputer -Credential $Credential
 
 # NOTE: this is deliberately NON-FATAL, unlike earlier versions of this
 # script. Some environments block ICMP entirely via firewall policy, in
@@ -618,16 +666,24 @@ $script:WinRMTransport = Resolve-WinRMTransport -ComputerName $TargetComputer -C
 if (-not $script:WinRMTransport) {
     $hint = @()
     $hint += "Ensure PS Remoting is enabled on the target (Enable-PSRemoting) and that the relevant listener port is open through the firewall: 5985 for HTTP, 5986 for HTTPS (Get-ChildItem WSMan:\localhost\Listener on the target shows which listeners exist)."
-    if (-not $UseSSL)               { $hint += "Both HTTP/5985 and HTTPS/5986 were tried automatically and neither answered." }
+    $hint += "Per-transport results: $($script:WinRMConnectionDiagnostics -join ' | ')"
     if (-not $SkipCertificateCheck) { $hint += "The HTTPS/5986 probe validated the listener certificate - if that listener uses a self-signed or name-mismatched certificate this probe fails by design; re-run with -SkipCertificateCheck to accept it, or install a certificate whose CN/SAN matches '$TargetComputer' exactly." }
     $hint += "For workgroup/local-account or IP connections, prefer trusted HTTPS, or use only a customer-approved, narrowly scoped TrustedHosts configuration. Supply target-qualified credentials such as SERVERB\Admin; a filtered local-account token may lack administrative rights. No TrustedHosts, UAC, or authentication policy is changed by this script."
-    throw "WinRM is not reachable on $TargetComputer over any supported transport. $($hint -join ' ')"
+    throw "No authenticated PowerShell session could be opened to $TargetComputer using the permitted transports. This is not proof that both TCP ports are closed. $($hint -join ' ')"
 }
 
 Write-Log "WinRM reachable on $TargetComputer over $(Get-WinRMTransportLabel $script:WinRMTransport)." "SUCCESS"
 if ($script:WinRMTransport -eq "HttpsSkipCert") {
     Write-Log "WinRM certificate validation is BYPASSED for this run (-SkipCertificateCheck). The channel is still encrypted, but the target's identity is NOT verified - install a trusted certificate matching '$TargetComputer' to remove this exposure." "WARN"
 }
+
+if ($TestConnectionOnly) {
+    Write-Log "Authenticated PowerShell connection verified. Connection-only test finished: no target files staged, no upgrade prechecks/backup run, and Setup was not launched. Administrative/upgrade readiness still requires the normal preflight." "SUCCESS"
+    return
+}
+Import-LocalStatusMirrorCache
+Write-LocalStatusMirror
+Write-Log "Server A status mirror: $script:LocalStatusMirrorPath"
 
 # Consumed by Invoke-Command/New-PSSession below - built from the resolved transport.
 $sessionParams = Get-WinRMSessionParams
